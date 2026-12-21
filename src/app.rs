@@ -36,6 +36,7 @@ use tower_http::{
 use crate::{
     config::Config,
     error::ApiError,
+    proxy::{self, hibp::HibpProxy, icons::IconProxy},
     telemetry::sanitize_uri_for_logs,
     tls::{TlsError, load_tls_acceptor},
 };
@@ -61,15 +62,30 @@ pub enum ServeError {
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
+    pub icon_proxy: IconProxy,
+    pub hibp_proxy: HibpProxy,
     ready: Arc<AtomicBool>,
 }
 
 impl AppState {
     pub fn new(config: Config) -> Self {
+        let icon_proxy = IconProxy::new(
+            config.icon_proxy_enabled,
+            config.data_dir.join("icon-cache"),
+        );
+        let hibp_proxy = HibpProxy::new(config.hibp_proxy_enabled);
         Self {
             config: Arc::new(config),
+            icon_proxy,
+            hibp_proxy,
             ready: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    pub fn with_proxies(mut self, icon_proxy: IconProxy, hibp_proxy: HibpProxy) -> Self {
+        self.icon_proxy = icon_proxy;
+        self.hibp_proxy = hibp_proxy;
+        self
     }
 
     pub fn is_ready(&self) -> bool {
@@ -131,6 +147,11 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/api/v1/icons/{domain}", get(proxy::get_icon))
+        .route(
+            "/api/v1/breach/range/{prefix5}",
+            get(proxy::get_breach_range),
+        )
         .with_state(state)
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
