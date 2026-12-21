@@ -23,6 +23,9 @@ pub enum ApiError {
     #[error("conflict")]
     Conflict(serde_json::Value),
 
+    #[error("payload too large: {0}")]
+    PayloadTooLarge(String),
+
     #[error("rate limit exceeded")]
     TooManyRequests { retry_after_secs: u64 },
 
@@ -74,6 +77,12 @@ impl IntoResponse for ApiError {
                 "conflict",
                 "revision conflict".to_owned(),
                 Some(payload),
+            ),
+            Self::PayloadTooLarge(msg) => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                msg,
+                None,
             ),
             Self::TooManyRequests { retry_after_secs } => {
                 retry_after = Some(retry_after_secs.max(1));

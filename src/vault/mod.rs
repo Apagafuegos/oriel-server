@@ -6,9 +6,11 @@
 //! server ever observing plaintext: only opaque, client-encrypted envelopes
 //! cross this boundary.
 
+pub mod attachments;
+
 use std::{
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -170,6 +172,34 @@ pub struct SyncResponse {
 pub struct WsTicketResponse {
     pub ticket: String,
     pub expires_in_secs: u64,
+}
+
+/// Default soft-delete trash retention window (30 days in milliseconds).
+pub const DEFAULT_TRASH_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+
+/// Spawn a periodic background job purging soft-deleted vault items older than `retention_ms`.
+pub fn spawn_trash_purge_task(
+    repo: Arc<dyn VaultRepository>,
+    interval: Duration,
+    retention_ms: i64,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let cutoff = now_ms().saturating_sub(retention_ms);
+            match repo.purge_deleted_vault_items(cutoff).await {
+                Ok(purged) if purged > 0 => {
+                    tracing::info!(purged, "purged expired soft-deleted vault items");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to purge expired soft-deleted vault items");
+                }
+            }
+        }
+    })
 }
 
 /// Mounts the vault item/folder CRUD, delta-sync, and WS-ticket routes.

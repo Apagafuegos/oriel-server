@@ -139,4 +139,7 @@ pub trait VaultRepository: Send + Sync {
         after_seq: i64,
         limit: i64,
     ) -> Result<Vec<AuditEventRecord>, DbError>;
+
+    /// Permanently removes soft-deleted vault items whose `deleted_at <= deleted_before_ms`.
+    async fn purge_deleted_vault_items(&self, deleted_before_ms: i64) -> Result<u64, DbError>;
 }

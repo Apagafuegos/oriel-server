@@ -38,6 +38,7 @@ use crate::{
         AuthVerifier,
         opaque::{AuthRouterState, auth_router},
     },
+    blob::BlobStore,
     config::Config,
     db::VaultRepository,
     error::ApiError,
@@ -45,7 +46,11 @@ use crate::{
     sends::{AccessSendRequest, AccessSendResponse, SendRepository},
     telemetry::sanitize_uri_for_logs,
     tls::{TlsError, load_tls_acceptor},
-    vault::{VaultRouterState, vault_router},
+    vault::{
+        VaultRouterState,
+        attachments::{AttachmentRepository, AttachmentRouterState, attachments_router},
+        vault_router,
+    },
     ws::{self, SyncHub},
 };
 
@@ -77,6 +82,8 @@ pub struct AppState {
     pub auth_router_state: Option<AuthRouterState>,
     pub vault_repo: Option<Arc<dyn VaultRepository>>,
     pub send_repo: Option<Arc<dyn SendRepository>>,
+    pub attachment_repo: Option<Arc<dyn AttachmentRepository>>,
+    pub blob_store: Option<Arc<dyn BlobStore>>,
     ready: Arc<AtomicBool>,
     http_requests_total: Arc<AtomicU64>,
 }
@@ -109,6 +116,8 @@ impl AppState {
             auth_router_state: None,
             vault_repo: None,
             send_repo: None,
+            attachment_repo: None,
+            blob_store: None,
             ready: Arc::new(AtomicBool::new(true)),
             http_requests_total: Arc::new(AtomicU64::new(0)),
         }
@@ -132,6 +141,16 @@ impl AppState {
     pub fn with_auth_router(mut self, auth_state: AuthRouterState) -> Self {
         self.auth = AuthVerifier::new(Arc::new(auth_state.token_authority.clone()));
         self.auth_router_state = Some(auth_state);
+        self
+    }
+
+    pub fn with_attachments(
+        mut self,
+        attachment_repo: Arc<dyn AttachmentRepository>,
+        blob_store: Arc<dyn BlobStore>,
+    ) -> Self {
+        self.attachment_repo = Some(attachment_repo);
+        self.blob_store = Some(blob_store);
         self
     }
 
@@ -285,6 +304,16 @@ pub fn build_router(state: AppState) -> Router {
         })
     });
 
+    let attachment_routes = match (&state.attachment_repo, &state.blob_store) {
+        (Some(repo), Some(blobs)) => Some(attachments_router(AttachmentRouterState {
+            repo: Arc::clone(repo),
+            blobs: Arc::clone(blobs),
+            auth: state.auth.clone(),
+            max_attachment_bytes: state.config.max_attachment_bytes,
+        })),
+        _ => None,
+    };
+
     let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -306,6 +335,15 @@ pub fn build_router(state: AppState) -> Router {
         router = router.merge(vault_routes);
     }
 
+    // Apply JSON body limit to standard API routes, then merge streaming
+    // attachment routes outside it so large encrypted uploads stream up to
+    // `PK_MAX_ATTACHMENT_BYTES` without hitting the 2 MiB JSON cap.
+    router = router.layer(RequestBodyLimitLayer::new(max_body_bytes));
+
+    if let Some(attachment_routes) = attachment_routes {
+        router = router.merge(attachment_routes);
+    }
+
     router
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
@@ -324,7 +362,6 @@ pub fn build_router(state: AppState) -> Router {
             HeaderValue::from_static("no-referrer"),
         ))
         .layer(CompressionLayer::new())
-        .layer(RequestBodyLimitLayer::new(max_body_bytes))
         .layer(cors)
         .layer(trace_layer)
         .layer(PropagateRequestIdLayer::new(X_REQUEST_ID))
@@ -369,10 +406,13 @@ where
         let acceptor = load_tls_acceptor(&tls_cfg.cert_path, &tls_cfg.key_path)?;
         serve_tls_listener(listener, acceptor, router, shutdown).await
     } else {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown)
-            .await
-            .map_err(ServeError::Io)
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown)
+        .await
+        .map_err(ServeError::Io)
     }
 }
 
