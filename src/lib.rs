@@ -5,6 +5,7 @@ pub mod db;
 pub mod error;
 pub mod proxy;
 pub mod rate_limit;
+pub mod sends;
 pub mod telemetry;
 pub mod tls;
 pub mod ws;
