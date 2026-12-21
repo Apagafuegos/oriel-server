@@ -4,6 +4,7 @@ pub mod blob;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod orgs;
 pub mod proxy;
 pub mod rate_limit;
 pub mod sends;
