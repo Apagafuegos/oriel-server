@@ -10,7 +10,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{FromRef, State},
     http::{HeaderName, HeaderValue, Method, Request, header},
     routing::get,
 };
@@ -39,6 +39,7 @@ use crate::{
     proxy::{self, hibp::HibpProxy, icons::IconProxy},
     telemetry::sanitize_uri_for_logs,
     tls::{TlsError, load_tls_acceptor},
+    ws::{self, SyncHub},
 };
 
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
@@ -64,7 +65,14 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub icon_proxy: IconProxy,
     pub hibp_proxy: HibpProxy,
+    pub sync_hub: SyncHub,
     ready: Arc<AtomicBool>,
+}
+
+impl FromRef<AppState> for SyncHub {
+    fn from_ref(state: &AppState) -> Self {
+        state.sync_hub.clone()
+    }
 }
 
 impl AppState {
@@ -78,6 +86,7 @@ impl AppState {
             config: Arc::new(config),
             icon_proxy,
             hibp_proxy,
+            sync_hub: SyncHub::new(),
             ready: Arc::new(AtomicBool::new(true)),
         }
     }
@@ -147,6 +156,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/api/v1/sync/ws", get(ws::ws_handler))
         .route("/api/v1/icons/{domain}", get(proxy::get_icon))
         .route(
             "/api/v1/breach/range/{prefix5}",

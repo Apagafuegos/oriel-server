@@ -6,3 +6,4 @@ pub mod error;
 pub mod proxy;
 pub mod telemetry;
 pub mod tls;
+pub mod ws;
