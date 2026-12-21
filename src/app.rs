@@ -10,9 +10,9 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{FromRef, State},
+    extract::{FromRef, Path, State},
     http::{HeaderName, HeaderValue, Method, Request, header},
-    routing::get,
+    routing::{get, post},
 };
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
@@ -34,11 +34,15 @@ use tower_http::{
 };
 
 use crate::{
+    auth::AuthVerifier,
     config::Config,
+    db::VaultRepository,
     error::ApiError,
     proxy::{self, hibp::HibpProxy, icons::IconProxy},
+    sends::{AccessSendRequest, AccessSendResponse, SendRepository},
     telemetry::sanitize_uri_for_logs,
     tls::{TlsError, load_tls_acceptor},
+    vault::{VaultRouterState, vault_router},
     ws::{self, SyncHub},
 };
 
@@ -66,6 +70,9 @@ pub struct AppState {
     pub icon_proxy: IconProxy,
     pub hibp_proxy: HibpProxy,
     pub sync_hub: SyncHub,
+    pub auth: AuthVerifier,
+    pub vault_repo: Option<Arc<dyn VaultRepository>>,
+    pub send_repo: Option<Arc<dyn SendRepository>>,
     ready: Arc<AtomicBool>,
     http_requests_total: Arc<AtomicU64>,
 }
@@ -73,6 +80,12 @@ pub struct AppState {
 impl FromRef<AppState> for SyncHub {
     fn from_ref(state: &AppState) -> Self {
         state.sync_hub.clone()
+    }
+}
+
+impl FromRef<AppState> for AuthVerifier {
+    fn from_ref(state: &AppState) -> Self {
+        state.auth.clone()
     }
 }
 
@@ -88,9 +101,27 @@ impl AppState {
             icon_proxy,
             hibp_proxy,
             sync_hub: SyncHub::new(),
+            auth: AuthVerifier::default(),
+            vault_repo: None,
+            send_repo: None,
             ready: Arc::new(AtomicBool::new(true)),
             http_requests_total: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn with_repositories(
+        mut self,
+        vault_repo: Arc<dyn VaultRepository>,
+        send_repo: Arc<dyn SendRepository>,
+    ) -> Self {
+        self.vault_repo = Some(vault_repo);
+        self.send_repo = Some(send_repo);
+        self
+    }
+
+    pub fn with_auth(mut self, auth: AuthVerifier) -> Self {
+        self.auth = auth;
+        self
     }
 
     pub fn http_requests_total(&self) -> u64 {
@@ -122,11 +153,57 @@ async fn healthz() -> Json<HealthResponse> {
 }
 
 async fn readyz(State(state): State<AppState>) -> Result<Json<HealthResponse>, ApiError> {
-    if state.is_ready() {
-        Ok(Json(HealthResponse { status: "ready" }))
-    } else {
-        Err(ApiError::ServiceUnavailable("server not ready".to_owned()))
+    if !state.is_ready() {
+        return Err(ApiError::ServiceUnavailable("server not ready".to_owned()));
     }
+    if let Some(repo) = &state.vault_repo
+        && repo.ping().await.is_err()
+    {
+        return Err(ApiError::ServiceUnavailable(
+            "database connectivity check failed".to_owned(),
+        ));
+    }
+    Ok(Json(HealthResponse { status: "ready" }))
+}
+
+async fn access_send_route(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    body: Option<Json<AccessSendRequest>>,
+) -> Result<Json<AccessSendResponse>, ApiError> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let Some(repo) = &state.send_repo else {
+        return Err(ApiError::NotFound);
+    };
+
+    let verifier = body
+        .and_then(|Json(req)| req.password_verifier)
+        .map(|encoded| STANDARD.decode(encoded))
+        .transpose()
+        .map_err(|_| ApiError::BadRequest("invalid password_verifier encoding".to_owned()))?;
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let payload = repo
+        .access_send(&token, verifier.as_deref(), now_ms)
+        .await
+        .map_err(|err| match err {
+            crate::sends::SendError::NotFound => ApiError::NotFound,
+            crate::sends::SendError::Unauthorized => ApiError::Unauthorized,
+            crate::sends::SendError::InvalidInput(msg) => ApiError::BadRequest(msg),
+            crate::sends::SendError::Db(_) => ApiError::Internal,
+        })?;
+
+    Ok(Json(AccessSendResponse {
+        id: payload.id,
+        kind: payload.kind,
+        envelope: STANDARD.encode(&payload.envelope),
+        blob_key: payload.blob_key,
+        access_count: payload.access_count,
+        max_access_count: payload.max_access_count,
+        expires_at: payload.expires_at,
+        purged_after_access: payload.purged_after_access,
+    }))
 }
 
 async fn metrics(State(state): State<AppState>) -> axum::response::Response {
@@ -187,17 +264,32 @@ pub fn build_router(state: AppState) -> Router {
             },
         );
 
-    Router::new()
+    let vault_routes = state.vault_repo.as_ref().map(|repo| {
+        vault_router(VaultRouterState {
+            repo: Arc::clone(repo),
+            sync_hub: state.sync_hub.clone(),
+            auth: state.auth.clone(),
+        })
+    });
+
+    let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/api/v1/sync/ws", get(ws::ws_handler))
+        .route("/api/v1/send/{token}", post(access_send_route))
         .route("/api/v1/icons/{domain}", get(proxy::get_icon))
         .route(
             "/api/v1/breach/range/{prefix5}",
             get(proxy::get_breach_range),
         )
-        .with_state(state)
+        .with_state(state);
+
+    if let Some(vault_routes) = vault_routes {
+        router = router.merge(vault_routes);
+    }
+
+    router
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
