@@ -3,7 +3,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -67,6 +67,7 @@ pub struct AppState {
     pub hibp_proxy: HibpProxy,
     pub sync_hub: SyncHub,
     ready: Arc<AtomicBool>,
+    http_requests_total: Arc<AtomicU64>,
 }
 
 impl FromRef<AppState> for SyncHub {
@@ -88,7 +89,12 @@ impl AppState {
             hibp_proxy,
             sync_hub: SyncHub::new(),
             ready: Arc::new(AtomicBool::new(true)),
+            http_requests_total: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn http_requests_total(&self) -> u64 {
+        self.http_requests_total.load(Ordering::Relaxed)
     }
 
     pub fn with_proxies(mut self, icon_proxy: IconProxy, hibp_proxy: HibpProxy) -> Self {
@@ -123,10 +129,37 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<HealthResponse>, A
     }
 }
 
+async fn metrics(State(state): State<AppState>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let ready = u8::from(state.is_ready());
+    let active_ws = state.sync_hub.active_connections();
+    let requests = state.http_requests_total();
+    let body = format!(
+        "# HELP pk_server_ready Whether pk-server is ready to serve traffic (1 = ready, 0 = not ready)\n\
+         # TYPE pk_server_ready gauge\n\
+         pk_server_ready {ready}\n\
+         # HELP pk_server_ws_active_connections Number of active authenticated WebSocket sync connections\n\
+         # TYPE pk_server_ws_active_connections gauge\n\
+         pk_server_ws_active_connections {active_ws}\n\
+         # HELP pk_server_http_requests_total Total HTTP responses served by pk-server\n\
+         # TYPE pk_server_http_requests_total counter\n\
+         pk_server_http_requests_total {requests}\n"
+    );
+
+    let mut resp = (axum::http::StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    resp
+}
+
 /// Build the configured Axum router with full security, CORS, limit, and scrubbing middleware.
 pub fn build_router(state: AppState) -> Router {
     let max_body_bytes = state.config.max_body_bytes;
     let cors = build_cors_layer(&state.config.cors_allowed_origins);
+    let request_counter = Arc::clone(&state.http_requests_total);
 
     let trace_layer = TraceLayer::new_for_http()
         .make_span_with(|request: &Request<_>| {
@@ -144,7 +177,8 @@ pub fn build_router(state: AppState) -> Router {
             )
         })
         .on_response(
-            |response: &axum::http::Response<_>, latency: Duration, _span: &tracing::Span| {
+            move |response: &axum::http::Response<_>, latency: Duration, _span: &tracing::Span| {
+                request_counter.fetch_add(1, Ordering::Relaxed);
                 tracing::info!(
                     status = response.status().as_u16(),
                     latency_ms = latency.as_millis() as u64,
@@ -156,6 +190,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics))
         .route("/api/v1/sync/ws", get(ws::ws_handler))
         .route("/api/v1/icons/{domain}", get(proxy::get_icon))
         .route(
