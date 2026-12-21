@@ -1,4 +1,5 @@
 pub mod app;
+pub mod blob;
 pub mod config;
 pub mod db;
 pub mod error;
