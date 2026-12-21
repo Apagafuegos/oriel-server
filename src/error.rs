@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
@@ -22,6 +22,9 @@ pub enum ApiError {
 
     #[error("conflict")]
     Conflict(serde_json::Value),
+
+    #[error("rate limit exceeded")]
+    TooManyRequests { retry_after_secs: u64 },
 
     #[error("service unavailable")]
     ServiceUnavailable(String),
@@ -45,6 +48,7 @@ struct ErrorBody<'a> {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let mut retry_after: Option<u64> = None;
         let (status, code, message, details) = match self {
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg, None),
             Self::Unauthorized => (
@@ -71,6 +75,15 @@ impl IntoResponse for ApiError {
                 "revision conflict".to_owned(),
                 Some(payload),
             ),
+            Self::TooManyRequests { retry_after_secs } => {
+                retry_after = Some(retry_after_secs.max(1));
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    "too many requests".to_owned(),
+                    Some(serde_json::json!({ "retry_after_secs": retry_after_secs.max(1) })),
+                )
+            }
             Self::ServiceUnavailable(msg) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "service_unavailable",
@@ -92,6 +105,12 @@ impl IntoResponse for ApiError {
                 details,
             },
         };
-        (status, Json(body)).into_response()
+        let mut resp = (status, Json(body)).into_response();
+        if let Some(secs) = retry_after
+            && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+        {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        resp
     }
 }

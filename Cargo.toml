@@ -8,10 +8,12 @@ description = "Self-hosted zero-knowledge backend server for Password Keeper (pk
 
 [dependencies]
 async-trait = "0.1"
+aws-lc-rs = "1.20"
 axum = { version = "0.8", features = ["ws", "macros"] }
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+ed25519-dalek = "3.0.0"
 futures-util = "0.3"
 getrandom = "0.4"
 hex = "0.4"
@@ -21,12 +23,13 @@ hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 ipnet = "2"
 lru = "0.12"
-pk-crypto = { git = "https://github.com/Apagafuegos/pk-core.git", rev = "777347e7815323c2f601ce9a372ed6e67e813bcf" }
+pk-crypto = { git = "https://github.com/Apagafuegos/pk-core.git", rev = "c3e12aac387c8f0a8b5b652edc2b006b0a184085" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "charset"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1 = "0.10"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "sqlite", "postgres", "migrate", "macros", "uuid", "chrono"] }
 subtle = "2"

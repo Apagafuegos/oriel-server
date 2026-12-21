@@ -34,7 +34,10 @@ use tower_http::{
 };
 
 use crate::{
-    auth::AuthVerifier,
+    auth::{
+        AuthVerifier,
+        opaque::{AuthRouterState, auth_router},
+    },
     config::Config,
     db::VaultRepository,
     error::ApiError,
@@ -71,6 +74,7 @@ pub struct AppState {
     pub hibp_proxy: HibpProxy,
     pub sync_hub: SyncHub,
     pub auth: AuthVerifier,
+    pub auth_router_state: Option<AuthRouterState>,
     pub vault_repo: Option<Arc<dyn VaultRepository>>,
     pub send_repo: Option<Arc<dyn SendRepository>>,
     ready: Arc<AtomicBool>,
@@ -102,6 +106,7 @@ impl AppState {
             hibp_proxy,
             sync_hub: SyncHub::new(),
             auth: AuthVerifier::default(),
+            auth_router_state: None,
             vault_repo: None,
             send_repo: None,
             ready: Arc::new(AtomicBool::new(true)),
@@ -121,6 +126,12 @@ impl AppState {
 
     pub fn with_auth(mut self, auth: AuthVerifier) -> Self {
         self.auth = auth;
+        self
+    }
+
+    pub fn with_auth_router(mut self, auth_state: AuthRouterState) -> Self {
+        self.auth = AuthVerifier::new(Arc::new(auth_state.token_authority.clone()));
+        self.auth_router_state = Some(auth_state);
         self
     }
 
@@ -264,6 +275,8 @@ pub fn build_router(state: AppState) -> Router {
             },
         );
 
+    let auth_routes = state.auth_router_state.clone().map(auth_router);
+
     let vault_routes = state.vault_repo.as_ref().map(|repo| {
         vault_router(VaultRouterState {
             repo: Arc::clone(repo),
@@ -284,6 +297,10 @@ pub fn build_router(state: AppState) -> Router {
             get(proxy::get_breach_range),
         )
         .with_state(state);
+
+    if let Some(auth_routes) = auth_routes {
+        router = router.merge(auth_routes);
+    }
 
     if let Some(vault_routes) = vault_routes {
         router = router.merge(vault_routes);
