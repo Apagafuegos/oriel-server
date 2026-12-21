@@ -138,10 +138,16 @@ async fn sqlite_cold_start_and_readyz_under_100ms() -> TestResult {
     let readyz = get(&app, "/readyz").await?;
     assert_eq!(readyz.status(), StatusCode::OK);
 
-    // Generous CI ceiling; the target is < 100 ms on a warm host.
+    // Strict < 100 ms SLA in release builds (also verified by `tests/load_bench.rs`);
+    // generous sanity ceiling for unoptimized debug builds on shared CI runners.
+    let budget = if cfg!(debug_assertions) {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_millis(100)
+    };
     assert!(
-        cold_start < Duration::from_millis(500),
-        "sqlite cold start took {cold_start:?}, expected < 500 ms"
+        cold_start < budget,
+        "sqlite cold start took {cold_start:?}, expected < {budget:?}"
     );
 
     pool.close().await;
