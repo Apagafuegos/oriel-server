@@ -1,0 +1,65 @@
+# pk-server self-hosted deployment (default: embedded SQLite on a named volume).
+#
+#   docker compose up -d --build
+#
+# Optional PostgreSQL backend:
+#
+#   docker compose --profile postgres up -d --build
+#
+# The container listens on 0.0.0.0:8443 without TLS, so it is expected to sit
+# behind a TLS-terminating reverse proxy (hence PK_ALLOW_INSECURE_HTTP=true).
+# Terminate TLS inside the container instead by mounting a cert/key and setting
+# PK_TLS_CERT_PATH / PK_TLS_KEY_PATH, then dropping PK_ALLOW_INSECURE_HTTP.
+
+services:
+  pk-server:
+    build: .
+    image: pk-server:local
+    container_name: pk-server
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "8443:8443"
+    volumes:
+      - pk-data:/data
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    environment:
+      PK_LISTEN_ADDR: 0.0.0.0:8443
+      PK_DATA_DIR: /data
+      PK_DATABASE_URL: sqlite:///data/pk.db?mode=rwc
+      PK_ALLOW_INSECURE_HTTP: "true"
+      PK_LOG_LEVEL: info
+      PK_LOG_FORMAT: json
+      PK_ICON_PROXY_ENABLED: "false"
+      PK_HIBP_PROXY_ENABLED: "false"
+      PK_BLOB_BACKEND: fs
+      # To use the postgres profile instead of SQLite:
+      # PK_DATABASE_URL: postgres://pk:pk@postgres:5432/pk
+
+  # Optional backend, enabled with `--profile postgres`.
+  postgres:
+    profiles: ["postgres"]
+    image: postgres:16-alpine
+    container_name: pk-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${PK_POSTGRES_USER:-pk}
+      POSTGRES_PASSWORD: ${PK_POSTGRES_PASSWORD:?Set PK_POSTGRES_PASSWORD in .env when using the postgres profile}
+      POSTGRES_DB: ${PK_POSTGRES_DB:-pk}
+    volumes:
+      - pk-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PK_POSTGRES_USER:-pk} -d ${PK_POSTGRES_DB:-pk}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  pk-data:
+  pk-postgres:
