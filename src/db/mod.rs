@@ -14,11 +14,15 @@ use sqlx::{
 use uuid::Uuid;
 
 pub mod models;
+pub mod postgres;
+pub mod sqlite;
 
 pub use models::{
     AuditEventRecord, FolderRecord, NewAuditEvent, UpsertFolder, UpsertVaultItem, UserRecord,
     VaultItemRecord,
 };
+pub use postgres::PostgresRepo;
+pub use sqlite::SqliteRepo;
 
 /// Migrations for the SQLite backend (`migrations/sqlite`).
 pub static SQLITE_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
