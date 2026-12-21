@@ -145,6 +145,14 @@ impl SyncHub {
     }
 }
 
+/// Tight per-connection WebSocket buffer and frame cap.
+///
+/// `/api/v1/sync/ws` only exchanges tiny JSON revision notifications (~50 bytes)
+/// and ping/close control frames. Capping per-socket read/write buffers at 4 KiB
+/// (instead of tungstenite's 128 KiB default) keeps 1,000 live sync connections
+/// well under ~30 MiB RSS and prevents oversized-frame memory exhaustion.
+const WS_BUFFER_BYTES: usize = 4 * 1024;
+
 /// Upgrades an authenticated request into a live sync WebSocket.
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
@@ -156,7 +164,12 @@ pub async fn ws_handler(
         .consume(&query.ticket)
         .ok_or(ApiError::Unauthorized)?;
 
-    Ok(ws.on_upgrade(move |socket| handle_socket(socket, hub, principal)))
+    Ok(ws
+        .read_buffer_size(WS_BUFFER_BYTES)
+        .write_buffer_size(WS_BUFFER_BYTES)
+        .max_message_size(WS_BUFFER_BYTES)
+        .max_frame_size(WS_BUFFER_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, hub, principal)))
 }
 
 async fn handle_socket(socket: WebSocket, hub: SyncHub, principal: WsTicketPrincipal) {
