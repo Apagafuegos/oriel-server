@@ -11,6 +11,7 @@ use super::{
     CreateSend, SendError, SendKind, SendPayload, SendRepository, decode_error, hash_share_token,
     map_sqlx, validate_create, verify_password_verifier,
 };
+use crate::db::sqlite::begin_write;
 
 /// [`SendRepository`] backed by a SQLite connection pool.
 #[derive(Clone)]
@@ -105,7 +106,7 @@ impl SendRepository for SqliteSendRepo {
         now_ms: i64,
     ) -> Result<SendPayload, SendError> {
         let token_hash = hash_share_token(share_token);
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let mut tx = begin_write(&self.pool).await.map_err(map_sqlx)?;
 
         let query = format!("SELECT {SELECT_COLUMNS} FROM sends WHERE share_token_hash = ?");
         let row = sqlx::query(&query)
