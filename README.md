@@ -16,7 +16,7 @@ A password change signs out every other device at once. So does signing out a de
 
 ## Backups
 
-The server makes a backup when it first starts and then every 24 hours, and keeps the last 7. They are in `backups` inside the data folder. `PK_BACKUP_DIR`, `PK_BACKUP_INTERVAL_HOURS` and `PK_BACKUP_KEEP` change that.
+The server makes a backup when it first starts and then every 24 hours, and keeps the last 14. They are in `backups` inside the data folder. `PK_BACKUP_DIR`, `PK_BACKUP_INTERVAL_HOURS` and `PK_BACKUP_KEEP` change that.
 
 **Copy them to another machine.** A backup on the same disk does not help when the disk fails:
 

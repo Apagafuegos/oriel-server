@@ -13,7 +13,7 @@ pub const DEFAULT_ACCESS_TOKEN_TTL_SECS: u64 = 900; // 15 min max per spec
 pub const MAX_ACCESS_TOKEN_TTL_SECS: u64 = 900;
 pub const DEFAULT_REFRESH_TOKEN_TTL_SECS: u64 = 30 * 24 * 60 * 60; // 30 days
 pub const DEFAULT_BACKUP_INTERVAL_HOURS: u64 = 24;
-pub const DEFAULT_BACKUP_KEEP: usize = 7;
+pub const DEFAULT_BACKUP_KEEP: usize = 14;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigError {
@@ -472,7 +472,7 @@ mod tests {
         let cfg = Config::from_map(&vars)?;
         assert_eq!(cfg.backup_dir, PathBuf::from("/data/backups"));
         assert_eq!(cfg.backup_interval, Some(Duration::from_secs(86_400)));
-        assert_eq!(cfg.backup_keep, 7);
+        assert_eq!(cfg.backup_keep, 14);
 
         vars.insert("PK_BACKUP_INTERVAL_HOURS".into(), "0".into());
         assert_eq!(Config::from_map(&vars)?.backup_interval, None);
