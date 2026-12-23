@@ -348,3 +348,66 @@ async fn postgres_repo_contract() -> TestResult {
 
     result
 }
+
+/// Every operation reads before it writes. In a deferred transaction, `SQLite`
+/// fails such a write at once if another one came in between, whatever the
+/// busy timeout says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_concurrent_writes_wait_for_each_other() -> TestResult {
+    const WRITERS: usize = 8;
+    const ROUNDS: usize = 10;
+
+    let dir = tempfile::tempdir()?;
+    let url = format!("sqlite://{}", dir.path().join("concurrent.db").display());
+    let repo = SqliteRepo::new(connect_sqlite(&url).await?);
+    let owner_id = Uuid::new_v4();
+    repo.create_user(&user_record(owner_id, "owner@example.test"))
+        .await?;
+
+    let mut writers = tokio::task::JoinSet::new();
+    for _ in 0..WRITERS {
+        let repo = repo.clone();
+        writers.spawn(async move {
+            let mut revisions = Vec::new();
+            for _ in 0..ROUNDS {
+                let folder = UpsertFolder {
+                    id: Uuid::new_v4(),
+                    owner_id,
+                    expected_revision: None,
+                    schema_version: 1,
+                    envelope: b"folder".to_vec(),
+                    now_ms: NOW_MS,
+                };
+                revisions.push(repo.upsert_folder(&folder).await?.revision_id);
+                let mut item = UpsertVaultItem {
+                    id: Uuid::new_v4(),
+                    owner_id,
+                    folder_id: None,
+                    collection_id: None,
+                    expected_revision: None,
+                    schema_version: 1,
+                    envelope: b"item".to_vec(),
+                    now_ms: NOW_MS,
+                };
+                let created = repo.upsert_vault_item(&item).await?.revision_id;
+                item.expected_revision = Some(created);
+                let updated = repo.upsert_vault_item(&item).await?.revision_id;
+                let deleted = repo
+                    .soft_delete_vault_item(owner_id, item.id, Some(updated), NOW_MS)
+                    .await?;
+                revisions.extend([created, updated, deleted]);
+            }
+            Ok::<_, DbError>(revisions)
+        });
+    }
+
+    let mut revisions = Vec::new();
+    while let Some(done) = writers.join_next().await {
+        revisions.extend(done??);
+    }
+    // No revision is lost or given out twice.
+    revisions.sort_unstable();
+    let expected: Vec<i64> = (1..).take(WRITERS * ROUNDS * 4).collect();
+    assert_eq!(revisions, expected);
+    Ok(())
+}
