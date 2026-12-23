@@ -1,5 +1,6 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 
+use axum::{Router, extract::ConnectInfo, routing::get};
 use pk_server::{
     app::{AppState, build_router, serve_tls_listener},
     config::Config,
@@ -192,6 +193,46 @@ async fn tls12_downgrade_attempt_is_rejected() -> TestResult {
         .await;
 
     assert!(result.is_err(), "TLS 1.2 handshake must be rejected");
+
+    let _ = tx.send(());
+    server_task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tls_connections_carry_the_client_address() -> TestResult {
+    let certs = generate_ephemeral_certs()?;
+    let acceptor = load_tls_acceptor(&certs.cert_path, &certs.key_path)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+
+    let router = Router::new().route(
+        "/peer",
+        get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }),
+    );
+    let (tx, rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        let _ = serve_tls_listener(listener, acceptor, router, async move {
+            let _ = rx.await;
+        })
+        .await;
+    });
+
+    let client_cfg = ClientConfig::builder_with_provider(Arc::new(pq_crypto_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(build_root_store(certs.cert_der)?)
+        .with_no_client_auth();
+    let tcp = TcpStream::connect(addr).await?;
+    let client_addr = tcp.local_addr()?;
+    let mut tls = TlsConnector::from(Arc::new(client_cfg))
+        .connect(ServerName::try_from("localhost")?, tcp)
+        .await?;
+    tls.write_all(b"GET /peer HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut resp = Vec::new();
+    tls.read_to_end(&mut resp).await?;
+    let text = String::from_utf8(resp)?;
+    assert!(text.ends_with(&client_addr.to_string()), "{text}");
 
     let _ = tx.send(());
     server_task.await?;

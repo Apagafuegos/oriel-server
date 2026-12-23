@@ -552,4 +552,14 @@ impl VaultRepository for PostgresRepo {
             .await?;
         Ok(rows.into_iter().map(AuditEventRecord::from).collect())
     }
+
+    async fn purge_deleted_vault_items(&self, deleted_before_ms: i64) -> Result<u64, DbError> {
+        let res = sqlx::query(
+            "DELETE FROM vault_items WHERE deleted_at IS NOT NULL AND deleted_at <= $1",
+        )
+        .bind(deleted_before_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
 }

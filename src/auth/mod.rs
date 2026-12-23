@@ -1,7 +1,11 @@
-//! Authentication boundary: fail-closed Bearer token extraction and `TokenVerifier` trait.
-//!
-//! Full OPAQUE + ML-KEM-768 registration/login and Ed25519 access-token issuance
-//! wire into [`TokenVerifier`] once `pk-core` Task 2.3 lands.
+//! Authentication boundary: fail-closed Bearer token extraction, `TokenVerifier` trait,
+//! hybrid `OPAQUE + ML-KEM-768` registration/login, Ed25519 access tokens, rotating refresh
+//! tokens, and account-level MFA (TOTP, recovery codes, WebAuthn/FIDO2).
+
+pub mod mfa;
+pub mod opaque;
+pub mod repo;
+pub mod tokens;
 
 use std::sync::Arc;
 
