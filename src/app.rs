@@ -9,8 +9,8 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
-    extract::{FromRef, Path, State},
+    Extension, Json, Router,
+    extract::{ConnectInfo, FromRef, Path, State},
     http::{HeaderName, HeaderValue, Method, Request, header},
     routing::{get, post},
 };
@@ -443,7 +443,8 @@ where
                     }
                 };
                 let acceptor = acceptor.clone();
-                let router = router.clone();
+                // Sign-in limits are per address, so handlers need the real peer here too.
+                let router = router.clone().layer(Extension(ConnectInfo(peer_addr)));
 
                 connections.spawn(async move {
                     let tls_stream = match acceptor.accept(stream).await {

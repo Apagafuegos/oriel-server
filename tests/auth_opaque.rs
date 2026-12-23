@@ -548,6 +548,30 @@ async fn mfa_gated_login_requires_totp_and_rejects_challenge_token_as_bearer() -
     .await?;
     assert_eq!(wrong_status, StatusCode::UNAUTHORIZED);
 
+    // A challenge from before a credential change is refused even with a valid code.
+    let stale_challenge = authority.issue_mfa_challenge(
+        user_id,
+        device_id,
+        "Phone".to_owned(),
+        "android".to_owned(),
+        0,
+        chrono::Utc::now().timestamp(),
+    )?;
+    let previous_step = u64::try_from(chrono::Utc::now().timestamp())? / 30 - 1;
+    let previous_code = String::from_utf8(
+        format_totp_code(compute_totp_code(&*totp_secret, previous_step)?).to_vec(),
+    )?;
+    let (stale_status, _, _) = post_json(
+        &router,
+        "/api/v1/auth/mfa/verify",
+        serde_json::json!({
+            "mfa_challenge_token": stale_challenge,
+            "totp_code": previous_code,
+        }),
+    )
+    .await?;
+    assert_eq!(stale_status, StatusCode::UNAUTHORIZED);
+
     // Valid TOTP code completes login and issues a real access token.
     let now_u64 = u64::try_from(chrono::Utc::now().timestamp())?;
     let valid_code = String::from_utf8(

@@ -720,6 +720,11 @@ async fn mfa_verify_handler(
         .map_err(|_| ApiError::Internal)?
         .ok_or(ApiError::Unauthorized)?;
 
+    // The password step is void once the account's credentials have changed.
+    if user.auth_epoch != claims.ep {
+        return Err(ApiError::Unauthorized);
+    }
+
     let (access_token, refresh_token) = issue_session_tokens(
         &state,
         user.id,
