@@ -67,6 +67,7 @@ fn user_record(id: Uuid) -> UserRecord {
         public_ed25519: vec![8; 32],
         public_mldsa65: vec![9; 32],
         auth_epoch: 1,
+        wrapped_keypair: None,
         mfa_totp_encrypted: None,
         quota_bytes: 1_073_741_824,
         created_at: 1_700_000_000_000,

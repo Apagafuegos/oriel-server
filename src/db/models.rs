@@ -17,6 +17,9 @@ pub struct UserRecord {
     pub public_xwing: Vec<u8>,
     pub public_ed25519: Vec<u8>,
     pub public_mldsa65: Vec<u8>,
+    /// The private keys, encrypted by the client. Accounts from before
+    /// migration 2 have none.
+    pub wrapped_keypair: Option<Vec<u8>>,
     pub auth_epoch: i64,
     pub mfa_totp_encrypted: Option<Vec<u8>>,
     pub quota_bytes: i64,

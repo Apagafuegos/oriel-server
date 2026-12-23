@@ -10,6 +10,12 @@
 # behind a TLS-terminating reverse proxy (hence PK_ALLOW_INSECURE_HTTP=true).
 # Terminate TLS inside the container instead by mounting a cert/key and setting
 # PK_TLS_CERT_PATH / PK_TLS_KEY_PATH, then dropping PK_ALLOW_INSECURE_HTTP.
+#
+# A backup is made every day in /data/backups. Copy them off this machine:
+#
+#   docker compose cp pk-server:/data/backups ./pk-backups
+#
+# See "Backups" in README.md for restoring one.
 
 services:
   pk-server:
@@ -38,6 +44,8 @@ services:
       PK_ICON_PROXY_ENABLED: "false"
       PK_HIBP_PROXY_ENABLED: "false"
       PK_BLOB_BACKEND: fs
+      # Set to "false" once everybody has an account.
+      PK_REGISTRATION_ENABLED: "true"
       # To use the postgres profile instead of SQLite:
       # PK_DATABASE_URL: postgres://pk:pk@postgres:5432/pk
 

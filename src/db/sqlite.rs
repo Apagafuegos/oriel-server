@@ -60,6 +60,7 @@ struct UserRow {
     public_xwing: Vec<u8>,
     public_ed25519: Vec<u8>,
     public_mldsa65: Vec<u8>,
+    wrapped_keypair: Option<Vec<u8>>,
     auth_epoch: i64,
     mfa_totp_encrypted: Option<Vec<u8>>,
     quota_bytes: i64,
@@ -80,6 +81,7 @@ impl TryFrom<UserRow> for UserRecord {
             public_xwing: row.public_xwing,
             public_ed25519: row.public_ed25519,
             public_mldsa65: row.public_mldsa65,
+            wrapped_keypair: row.wrapped_keypair,
             auth_epoch: row.auth_epoch,
             mfa_totp_encrypted: row.mfa_totp_encrypted,
             quota_bytes: row.quota_bytes,
@@ -185,7 +187,7 @@ impl TryFrom<AuditEventRow> for AuditEventRecord {
 }
 
 const USER_COLUMNS: &str = "id, email, opaque_record, kdf_params_json, account_wrap, \
-     public_xwing, public_ed25519, public_mldsa65, auth_epoch, mfa_totp_encrypted, \
+     public_xwing, public_ed25519, public_mldsa65, wrapped_keypair, auth_epoch, mfa_totp_encrypted, \
      quota_bytes, created_at, updated_at";
 
 const VAULT_ITEM_COLUMNS: &str = "id, owner_id, folder_id, collection_id, revision_id, \
@@ -229,8 +231,8 @@ impl VaultRepository for SqliteRepo {
     async fn create_user(&self, user: &UserRecord) -> Result<(), DbError> {
         let result = sqlx::query(
             "INSERT INTO users (id, email, opaque_record, kdf_params_json, account_wrap, \
-             public_xwing, public_ed25519, public_mldsa65, auth_epoch, mfa_totp_encrypted, \
-             quota_bytes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             public_xwing, public_ed25519, public_mldsa65, wrapped_keypair, auth_epoch, mfa_totp_encrypted, \
+             quota_bytes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(user.id.to_string())
         .bind(&user.email)
@@ -240,6 +242,7 @@ impl VaultRepository for SqliteRepo {
         .bind(user.public_xwing.as_slice())
         .bind(user.public_ed25519.as_slice())
         .bind(user.public_mldsa65.as_slice())
+        .bind(user.wrapped_keypair.as_deref())
         .bind(user.auth_epoch)
         .bind(user.mfa_totp_encrypted.as_deref())
         .bind(user.quota_bytes)

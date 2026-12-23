@@ -48,7 +48,12 @@ const SENSITIVE_KEYS: &[&str] = &[
     "envelope",
     "encrypted_payload",
     "recovery_code",
+    "recovery_codes",
+    "totp_code",
     "totp_secret",
+    "proof",
+    "account_wrap",
+    "wrapped_keypair",
 ];
 
 /// Query parameter keys that must be redacted whenever a URI is logged.

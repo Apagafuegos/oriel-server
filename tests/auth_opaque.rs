@@ -23,13 +23,15 @@ use pk_server::{
     app::{AppState, build_router},
     auth::{
         TokenVerifier,
-        mfa::{MfaService, compute_totp_code, format_totp_code, generate_totp_secret},
+        account_repo::AccountRepository,
+        mfa::{compute_totp_code, format_totp_code, generate_totp_secret},
         opaque::{
             AuthRouterState, KdfParamsResponse, LoginFinishResponse, LoginStartResponse,
             MfaVerifyResponse, RefreshTokenResponse, RegisterFinishResponse, RegisterStartResponse,
         },
         repo::SqliteAuthSessionRepo,
         tokens::Ed25519TokenAuthority,
+        totp::MfaKey,
     },
     config::Config,
     db::{SqliteRepo, VaultRepository, connect_sqlite},
@@ -51,7 +53,7 @@ fn floor_kdf() -> TestResult<KdfParams> {
 
 async fn setup_test_app(
     ip_max_requests: usize,
-    mfa: Option<MfaService>,
+    mfa_key: Option<MfaKey>,
 ) -> TestResult<(
     TempDir,
     axum::Router,
@@ -100,8 +102,8 @@ async fn setup_test_app(
         rate_limiter,
         Vec::new(),
     );
-    if let Some(mfa_svc) = mfa {
-        auth_state = auth_state.with_mfa(mfa_svc);
+    if let Some(key) = mfa_key {
+        auth_state = auth_state.with_mfa_key(key);
     }
 
     let router = build_router(app_state.with_auth_router(auth_state));
@@ -159,6 +161,7 @@ async fn register_via_http(
             "public_xwing": STANDARD.encode(vec![0x11u8; XWING_PUBLIC_KEY_LEN]),
             "public_ed25519": STANDARD.encode(vec![0x22u8; ED25519_PUBLIC_KEY_LEN]),
             "public_mldsa65": STANDARD.encode(vec![0x33u8; MLDSA65_PUBLIC_KEY_LEN]),
+            "wrapped_keypair": STANDARD.encode([0x44u8; 128]),
         }),
     )
     .await?;
@@ -477,8 +480,8 @@ async fn refresh_token_replay_revokes_family_disconnects_ws_and_writes_audit() -
 
 #[tokio::test]
 async fn mfa_gated_login_requires_totp_and_rejects_challenge_token_as_bearer() -> TestResult {
-    let mfa = MfaService::new("vault.example.test", "https://vault.example.test");
-    let (_dir, router, _repo, _hub, authority) = setup_test_app(100, Some(mfa.clone())).await?;
+    let key = MfaKey::from_bytes([7; 32]);
+    let (_dir, router, repo, _hub, authority) = setup_test_app(100, Some(key.clone())).await?;
     let email = "carol@example.test";
     let pw = MasterPassword::new("carol-master-password")?;
     let kdf = floor_kdf()?;
@@ -486,7 +489,9 @@ async fn mfa_gated_login_requires_totp_and_rejects_challenge_token_as_bearer() -
 
     // Enroll TOTP for Carol.
     let totp_secret = generate_totp_secret()?;
-    mfa.enroll_totp(user_id, totp_secret.to_vec(), Vec::new())?;
+    let sessions = SqliteAuthSessionRepo::new(repo.pool().clone());
+    let sealed = key.seal(user_id, &*totp_secret)?;
+    assert!(sessions.enable_totp(user_id, &sealed, 0, &[]).await?);
 
     // Complete OPAQUE login -> receives MfaRequired instead of access_token.
     let device_id = Uuid::new_v4();

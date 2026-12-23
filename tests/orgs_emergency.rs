@@ -46,6 +46,7 @@ async fn create_test_user(
         public_ed25519: ed_pk,
         public_mldsa65: mldsa_pk,
         auth_epoch: 1,
+        wrapped_keypair: None,
         mfa_totp_encrypted: None,
         quota_bytes: 1_073_741_824,
         created_at: NOW_MS,

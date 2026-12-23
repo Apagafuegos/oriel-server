@@ -40,6 +40,7 @@ fn make_user(id: Uuid, email: &str, quota_bytes: i64) -> UserRecord {
         public_ed25519: vec![0x22; 32],
         public_mldsa65: vec![0x33; 32],
         auth_epoch: 1,
+        wrapped_keypair: None,
         mfa_totp_encrypted: None,
         quota_bytes,
         created_at: 1_700_000_000_000,

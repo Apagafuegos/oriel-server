@@ -2,10 +2,13 @@
 //! hybrid `OPAQUE + ML-KEM-768` registration/login, Ed25519 access tokens, rotating refresh
 //! tokens, and account-level MFA (TOTP, recovery codes, WebAuthn/FIDO2).
 
+pub mod account;
+pub mod account_repo;
 pub mod mfa;
 pub mod opaque;
 pub mod repo;
 pub mod tokens;
+pub mod totp;
 
 use std::sync::Arc;
 
@@ -16,7 +19,10 @@ use axum::{
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::error::ApiError;
+use crate::{
+    auth::{repo::AuthSessionRepository, tokens::Ed25519TokenAuthority},
+    error::ApiError,
+};
 
 /// Authenticated caller identity derived strictly from a verified short-lived access token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +39,9 @@ pub enum AuthError {
 
     #[error("invalid or expired access token")]
     InvalidToken,
+
+    #[error("access token could not be checked")]
+    Unavailable,
 }
 
 /// Pluggable access-token verification boundary (implemented by Ed25519/PASETO verifier).
@@ -49,6 +58,27 @@ pub struct RejectAllVerifier;
 impl TokenVerifier for RejectAllVerifier {
     async fn verify_access_token(&self, _token: &str) -> Result<AuthenticatedPrincipal, AuthError> {
         Err(AuthError::InvalidToken)
+    }
+}
+
+/// Accepts an access token only while its device is signed in and the account's
+/// credentials are the ones it was issued under. So a sign-out or a password
+/// change takes effect at once, not when the token runs out.
+pub struct SessionVerifier {
+    pub tokens: Ed25519TokenAuthority,
+    pub sessions: Arc<dyn AuthSessionRepository>,
+}
+
+#[async_trait::async_trait]
+impl TokenVerifier for SessionVerifier {
+    async fn verify_access_token(&self, token: &str) -> Result<AuthenticatedPrincipal, AuthError> {
+        let principal = self.tokens.verify_access_token(token).await?;
+        let active = self
+            .sessions
+            .session_is_active(principal.user_id, principal.device_id, principal.auth_epoch)
+            .await
+            .map_err(|_| AuthError::Unavailable)?;
+        active.then_some(principal).ok_or(AuthError::InvalidToken)
     }
 }
 
@@ -99,6 +129,9 @@ where
             .0
             .verify_access_token(token)
             .await
-            .map_err(|_| ApiError::Unauthorized)
+            .map_err(|err| match err {
+                AuthError::Unavailable => ApiError::Internal,
+                AuthError::MissingToken | AuthError::InvalidToken => ApiError::Unauthorized,
+            })
     }
 }

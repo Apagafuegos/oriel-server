@@ -35,7 +35,8 @@ use tower_http::{
 
 use crate::{
     auth::{
-        AuthVerifier,
+        AuthVerifier, SessionVerifier,
+        account::account_router,
         opaque::{AuthRouterState, auth_router},
     },
     blob::BlobStore,
@@ -139,7 +140,10 @@ impl AppState {
     }
 
     pub fn with_auth_router(mut self, auth_state: AuthRouterState) -> Self {
-        self.auth = AuthVerifier::new(Arc::new(auth_state.token_authority.clone()));
+        self.auth = AuthVerifier::new(Arc::new(SessionVerifier {
+            tokens: auth_state.token_authority.clone(),
+            sessions: Arc::clone(&auth_state.session_repo),
+        }));
         self.auth_router_state = Some(auth_state);
         self
     }
@@ -294,7 +298,9 @@ pub fn build_router(state: AppState) -> Router {
             },
         );
 
-    let auth_routes = state.auth_router_state.clone().map(auth_router);
+    let auth_routes = state.auth_router_state.clone().map(|auth_state| {
+        auth_router(auth_state.clone()).merge(account_router(auth_state, state.auth.clone()))
+    });
 
     let vault_routes = state.vault_repo.as_ref().map(|repo| {
         vault_router(VaultRouterState {

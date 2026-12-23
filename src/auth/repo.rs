@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use crate::{
     agents::{GENESIS_AUDIT_HASH, ValidatedAuditInput, compute_audit_entry_hash},
+    auth::account_repo::AccountRepository,
     db::{DbError, sqlite::begin_write},
 };
 
@@ -56,19 +57,25 @@ pub enum RotateRefreshOutcome {
         device_id: Uuid,
         family_id: Uuid,
     },
-    /// Token unknown, expired, or device already revoked.
+    /// The device was signed out by its owner or by a password change.
+    DeviceRevoked,
+    /// Token unknown or expired.
     InvalidOrExpired,
 }
 
 /// Backend-agnostic session & refresh-token persistence contract.
 #[async_trait::async_trait]
-pub trait AuthSessionRepository: Send + Sync {
-    /// Register or update a device owned by `device.user_id`.
-    /// Rejects attempts to claim a `device.id` belonging to a different user.
-    async fn ensure_device(&self, device: &DeviceRecord) -> Result<(), DbError>;
-
-    /// Persist a newly issued refresh token (typically generation 1 of a fresh family).
-    async fn issue_refresh_token(&self, record: &RefreshTokenRecord) -> Result<(), DbError>;
+pub trait AuthSessionRepository: AccountRepository {
+    /// Signs in a device: registers or updates it and stores the first refresh
+    /// token of its session. `false` if `auth_epoch` is no longer the account's,
+    /// so that a sign-in begun with an old password never finishes.
+    /// Rejects a `device.id` that belongs to a different user.
+    async fn open_session(
+        &self,
+        device: &DeviceRecord,
+        token: &RefreshTokenRecord,
+        auth_epoch: i64,
+    ) -> Result<bool, DbError>;
 
     /// Atomically rotate `presented_hash` into `next_token_hash`, enforcing strict single-use
     /// and immediate whole-family revocation upon replay.
@@ -101,12 +108,35 @@ pub trait AuthSessionRepository: Send + Sync {
 
 #[derive(Clone)]
 pub struct SqliteAuthSessionRepo {
-    pool: SqlitePool,
+    pub(super) pool: SqlitePool,
 }
 
 impl SqliteAuthSessionRepo {
     pub const fn new(pool: SqlitePool) -> Self {
         Self { pool }
+    }
+
+    pub(super) async fn insert_refresh_token(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        record: &RefreshTokenRecord,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO refresh_tokens (id, user_id, device_id, family_id, generation, token_hash, expires_at, used_at, revoked_at, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(record.id.to_string())
+        .bind(record.user_id.to_string())
+        .bind(record.device_id.to_string())
+        .bind(record.family_id.to_string())
+        .bind(record.generation)
+        .bind(record.token_hash.as_slice())
+        .bind(record.expires_at)
+        .bind(record.used_at)
+        .bind(record.revoked_at)
+        .bind(record.created_at)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
     }
 }
 
@@ -122,16 +152,29 @@ struct SqliteRefreshRow {
     revoked_at: Option<i64>,
 }
 
-fn parse_uuid(raw: &str) -> Result<Uuid, DbError> {
+pub(super) fn parse_uuid(raw: &str) -> Result<Uuid, DbError> {
     Uuid::parse_str(raw).map_err(|err| DbError::Sqlx(sqlx::Error::Decode(Box::new(err))))
 }
 
 #[async_trait::async_trait]
 impl AuthSessionRepository for SqliteAuthSessionRepo {
-    async fn ensure_device(&self, device: &DeviceRecord) -> Result<(), DbError> {
+    async fn open_session(
+        &self,
+        device: &DeviceRecord,
+        token: &RefreshTokenRecord,
+        auth_epoch: i64,
+    ) -> Result<bool, DbError> {
         let mut tx = begin_write(&self.pool).await?;
         let id_str = device.id.to_string();
         let user_str = device.user_id.to_string();
+        let current: Option<i64> = sqlx::query_scalar("SELECT auth_epoch FROM users WHERE id = ?")
+            .bind(&user_str)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if current != Some(auth_epoch) {
+            tx.rollback().await?;
+            return Ok(false);
+        }
 
         let existing: Option<(String,)> =
             sqlx::query_as("SELECT user_id FROM devices WHERE id = ?")
@@ -176,28 +219,9 @@ impl AuthSessionRepository for SqliteAuthSessionRepo {
             }
         }
 
+        Self::insert_refresh_token(&mut tx, token).await?;
         tx.commit().await?;
-        Ok(())
-    }
-
-    async fn issue_refresh_token(&self, record: &RefreshTokenRecord) -> Result<(), DbError> {
-        sqlx::query(
-            "INSERT INTO refresh_tokens (id, user_id, device_id, family_id, generation, token_hash, expires_at, used_at, revoked_at, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(record.id.to_string())
-        .bind(record.user_id.to_string())
-        .bind(record.device_id.to_string())
-        .bind(record.family_id.to_string())
-        .bind(record.generation)
-        .bind(record.token_hash.as_slice())
-        .bind(record.expires_at)
-        .bind(record.used_at)
-        .bind(record.revoked_at)
-        .bind(record.created_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        Ok(true)
     }
 
     async fn rotate_refresh_token(
@@ -227,6 +251,26 @@ impl AuthSessionRepository for SqliteAuthSessionRepo {
         let device_id = parse_uuid(&row.device_id)?;
         let family_id = parse_uuid(&row.family_id)?;
 
+        // Before the replay check: the tokens of a signed-out device are all
+        // revoked, which is no sign of a stolen one.
+        let device_revoked: Option<(Option<i64>,)> =
+            sqlx::query_as("SELECT revoked_at FROM devices WHERE id = ? AND user_id = ?")
+                .bind(&row.device_id)
+                .bind(&row.user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((None,)) = device_revoked else {
+            sqlx::query(
+                "UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE family_id = ?",
+            )
+            .bind(now_ms)
+            .bind(&row.family_id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(RotateRefreshOutcome::DeviceRevoked);
+        };
+
         // Replay of an already-used or already-revoked refresh token -> revoke ENTIRE family!
         if row.used_at.is_some() || row.revoked_at.is_some() {
             sqlx::query(
@@ -253,25 +297,6 @@ impl AuthSessionRepository for SqliteAuthSessionRepo {
             tx.commit().await?;
             return Ok(RotateRefreshOutcome::InvalidOrExpired);
         }
-
-        // Reject if device has been explicitly revoked.
-        let device_revoked: Option<(Option<i64>,)> =
-            sqlx::query_as("SELECT revoked_at FROM devices WHERE id = ? AND user_id = ?")
-                .bind(&row.device_id)
-                .bind(&row.user_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some((None,)) = device_revoked else {
-            sqlx::query(
-                "UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE family_id = ?",
-            )
-            .bind(now_ms)
-            .bind(&row.family_id)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            return Ok(RotateRefreshOutcome::InvalidOrExpired);
-        };
 
         // Atomic compare-and-swap marking this token as used.
         let updated = sqlx::query(
@@ -406,12 +431,35 @@ impl AuthSessionRepository for SqliteAuthSessionRepo {
 
 #[derive(Clone)]
 pub struct PostgresAuthSessionRepo {
-    pool: PgPool,
+    pub(super) pool: PgPool,
 }
 
 impl PostgresAuthSessionRepo {
     pub const fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    pub(super) async fn insert_refresh_token(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        record: &RefreshTokenRecord,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO refresh_tokens (id, user_id, device_id, family_id, generation, token_hash, expires_at, used_at, revoked_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(record.id)
+        .bind(record.user_id)
+        .bind(record.device_id)
+        .bind(record.family_id)
+        .bind(record.generation)
+        .bind(record.token_hash.as_slice())
+        .bind(record.expires_at)
+        .bind(record.used_at)
+        .bind(record.revoked_at)
+        .bind(record.created_at)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
     }
 }
 
@@ -429,8 +477,22 @@ struct PgRefreshRow {
 
 #[async_trait::async_trait]
 impl AuthSessionRepository for PostgresAuthSessionRepo {
-    async fn ensure_device(&self, device: &DeviceRecord) -> Result<(), DbError> {
+    async fn open_session(
+        &self,
+        device: &DeviceRecord,
+        token: &RefreshTokenRecord,
+        auth_epoch: i64,
+    ) -> Result<bool, DbError> {
         let mut tx = self.pool.begin().await?;
+        let current: Option<i64> =
+            sqlx::query_scalar("SELECT auth_epoch FROM users WHERE id = $1 FOR SHARE")
+                .bind(device.user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if current != Some(auth_epoch) {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         let existing: Option<(Uuid,)> =
             sqlx::query_as("SELECT user_id FROM devices WHERE id = $1 FOR UPDATE")
                 .bind(device.id)
@@ -474,28 +536,9 @@ impl AuthSessionRepository for PostgresAuthSessionRepo {
             }
         }
 
+        Self::insert_refresh_token(&mut tx, token).await?;
         tx.commit().await?;
-        Ok(())
-    }
-
-    async fn issue_refresh_token(&self, record: &RefreshTokenRecord) -> Result<(), DbError> {
-        sqlx::query(
-            "INSERT INTO refresh_tokens (id, user_id, device_id, family_id, generation, token_hash, expires_at, used_at, revoked_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-        )
-        .bind(record.id)
-        .bind(record.user_id)
-        .bind(record.device_id)
-        .bind(record.family_id)
-        .bind(record.generation)
-        .bind(record.token_hash.as_slice())
-        .bind(record.expires_at)
-        .bind(record.used_at)
-        .bind(record.revoked_at)
-        .bind(record.created_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        Ok(true)
     }
 
     async fn rotate_refresh_token(
@@ -508,6 +551,16 @@ impl AuthSessionRepository for PostgresAuthSessionRepo {
     ) -> Result<RotateRefreshOutcome, DbError> {
         let mut tx = self.pool.begin().await?;
 
+        // Locks the account first, in the same order as a password change or a
+        // sign-out, so that neither can miss the token added below.
+        sqlx::query(
+            "SELECT 1 FROM users WHERE id = (SELECT user_id FROM refresh_tokens WHERE token_hash = $1) \
+             FOR SHARE",
+        )
+        .bind(presented_hash.as_slice())
+        .execute(&mut *tx)
+        .await?;
+
         let row: Option<PgRefreshRow> = sqlx::query_as(
             "SELECT id, user_id, device_id, family_id, generation, expires_at, used_at, revoked_at \
              FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE",
@@ -519,6 +572,24 @@ impl AuthSessionRepository for PostgresAuthSessionRepo {
         let Some(row) = row else {
             tx.rollback().await?;
             return Ok(RotateRefreshOutcome::InvalidOrExpired);
+        };
+
+        let device_revoked: Option<(Option<i64>,)> =
+            sqlx::query_as("SELECT revoked_at FROM devices WHERE id = $1 AND user_id = $2")
+                .bind(row.device_id)
+                .bind(row.user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((None,)) = device_revoked else {
+            sqlx::query(
+                "UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, $1) WHERE family_id = $2",
+            )
+            .bind(now_ms)
+            .bind(row.family_id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(RotateRefreshOutcome::DeviceRevoked);
         };
 
         if row.used_at.is_some() || row.revoked_at.is_some() {
@@ -546,24 +617,6 @@ impl AuthSessionRepository for PostgresAuthSessionRepo {
             tx.commit().await?;
             return Ok(RotateRefreshOutcome::InvalidOrExpired);
         }
-
-        let device_revoked: Option<(Option<i64>,)> =
-            sqlx::query_as("SELECT revoked_at FROM devices WHERE id = $1 AND user_id = $2")
-                .bind(row.device_id)
-                .bind(row.user_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some((None,)) = device_revoked else {
-            sqlx::query(
-                "UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, $1) WHERE family_id = $2",
-            )
-            .bind(now_ms)
-            .bind(row.family_id)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            return Ok(RotateRefreshOutcome::InvalidOrExpired);
-        };
 
         sqlx::query("UPDATE refresh_tokens SET used_at = $1 WHERE id = $2")
             .bind(now_ms)

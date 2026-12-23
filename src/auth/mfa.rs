@@ -207,33 +207,6 @@ pub fn generate_recovery_codes(count: usize) -> Result<(Vec<String>, Vec<[u8; 32
     Ok((plaintext, hashes))
 }
 
-/// Verify `presented` against `stored_hashes` without early-exit timing leaks,
-/// atomically consuming (removing) the matched hash on success.
-pub fn verify_and_consume_recovery_code(
-    stored_hashes: &mut Vec<[u8; 32]>,
-    presented: &str,
-) -> bool {
-    let normalized = normalize_recovery_code(presented);
-    if normalized.len() < 8 {
-        return false;
-    }
-    let candidate = hash_recovery_code(&normalized);
-
-    let mut matched_index: Option<usize> = None;
-    for (idx, stored) in stored_hashes.iter().enumerate() {
-        if bool::from(stored.ct_eq(&candidate)) && matched_index.is_none() {
-            matched_index = Some(idx);
-        }
-    }
-
-    if let Some(idx) = matched_index {
-        stored_hashes.swap_remove(idx);
-        true
-    } else {
-        false
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 3. WebAuthn / FIDO2 Server Assertion Verification (ES256 & EdDSA)
 // ---------------------------------------------------------------------------
@@ -459,17 +432,8 @@ pub fn verify_webauthn_assertion(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Per-Account MFA State Store (used by OPAQUE login MFA step-up)
+// 4. Security keys of accounts, in memory
 // ---------------------------------------------------------------------------
-
-/// Configured MFA factors for a user account.
-#[derive(Default)]
-struct UserMfaState {
-    totp_secret: Option<Zeroizing<Vec<u8>>>,
-    totp_last_used_step: Option<u64>,
-    recovery_code_hashes: Vec<[u8; 32]>,
-    webauthn_credentials: Vec<WebAuthnCredential>,
-}
 
 /// Summary of active MFA methods for a user (safe to expose in MFA challenge response).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -479,15 +443,15 @@ pub struct MfaMethodsSummary {
     pub recovery_codes_remaining: usize,
 }
 
-/// Thread-safe MFA factor registry integrating TOTP, recovery codes, and WebAuthn FIDO2
-/// into the `pk-server` login pipeline.
+/// Thread-safe registry of WebAuthn security keys for the login pipeline. One-time codes
+/// and recovery codes are in the database, see [`crate::auth::totp`].
 #[derive(Clone)]
 pub struct MfaService {
     rp_id: String,
     expected_origin: String,
     require_user_verification: bool,
     challenges: WebAuthnChallengeStore,
-    users: Arc<Mutex<HashMap<Uuid, UserMfaState>>>,
+    users: Arc<Mutex<HashMap<Uuid, Vec<WebAuthnCredential>>>>,
 }
 
 impl MfaService {
@@ -506,28 +470,11 @@ impl MfaService {
         self
     }
 
-    fn lock_users(&self) -> MutexGuard<'_, HashMap<Uuid, UserMfaState>> {
+    fn lock_users(&self) -> MutexGuard<'_, HashMap<Uuid, Vec<WebAuthnCredential>>> {
         match self.users.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         }
-    }
-
-    pub fn enroll_totp(
-        &self,
-        user_id: Uuid,
-        secret: Vec<u8>,
-        recovery_code_hashes: Vec<[u8; 32]>,
-    ) -> Result<(), MfaError> {
-        if secret.len() < 16 {
-            return Err(MfaError::InvalidConfig);
-        }
-        let mut users = self.lock_users();
-        let entry = users.entry(user_id).or_default();
-        entry.totp_secret = Some(Zeroizing::new(secret));
-        entry.totp_last_used_step = None;
-        entry.recovery_code_hashes = recovery_code_hashes;
-        Ok(())
     }
 
     pub fn enroll_webauthn(
@@ -539,54 +486,20 @@ impl MfaService {
             return Err(MfaError::InvalidConfig);
         }
         let mut users = self.lock_users();
-        let entry = users.entry(user_id).or_default();
-        entry.webauthn_credentials.push(credential);
+        users.entry(user_id).or_default().push(credential);
         Ok(())
     }
 
-    /// Returns `Some(summary)` if the account has at least one MFA factor enabled.
-    pub fn enrolled_methods(&self, user_id: Uuid) -> Option<MfaMethodsSummary> {
-        let users = self.lock_users();
-        let state = users.get(&user_id)?;
-        let totp = state.totp_secret.is_some();
-        let webauthn = !state.webauthn_credentials.is_empty();
-        if !totp && !webauthn {
-            return None;
-        }
-        Some(MfaMethodsSummary {
-            totp,
-            webauthn,
-            recovery_codes_remaining: state.recovery_code_hashes.len(),
-        })
+    /// Whether the account has a security key.
+    pub fn has_webauthn(&self, user_id: Uuid) -> bool {
+        self.lock_users()
+            .get(&user_id)
+            .is_some_and(|credentials| !credentials.is_empty())
     }
 
     pub fn issue_webauthn_challenge(&self, user_id: Uuid) -> Result<(Uuid, [u8; 32]), MfaError> {
         self.challenges
             .issue(user_id, DEFAULT_WEBAUTHN_CHALLENGE_TTL)
-    }
-
-    pub fn verify_totp(
-        &self,
-        user_id: Uuid,
-        code: &str,
-        now_unix_secs: u64,
-    ) -> Result<(), MfaError> {
-        let mut users = self.lock_users();
-        let state = users.get_mut(&user_id).ok_or(MfaError::NotEnrolled)?;
-        let secret = state.totp_secret.as_ref().ok_or(MfaError::NotEnrolled)?;
-        let step = verify_totp_code(secret, code, now_unix_secs, state.totp_last_used_step)?;
-        state.totp_last_used_step = Some(step);
-        Ok(())
-    }
-
-    pub fn verify_recovery_code(&self, user_id: Uuid, code: &str) -> Result<(), MfaError> {
-        let mut users = self.lock_users();
-        let state = users.get_mut(&user_id).ok_or(MfaError::NotEnrolled)?;
-        if verify_and_consume_recovery_code(&mut state.recovery_code_hashes, code) {
-            Ok(())
-        } else {
-            Err(MfaError::InvalidCode)
-        }
     }
 
     pub fn verify_webauthn(
@@ -597,9 +510,8 @@ impl MfaService {
     ) -> Result<u32, MfaError> {
         let challenge = self.challenges.consume(challenge_id, user_id)?;
         let mut users = self.lock_users();
-        let state = users.get_mut(&user_id).ok_or(MfaError::NotEnrolled)?;
-        let cred = state
-            .webauthn_credentials
+        let credentials = users.get_mut(&user_id).ok_or(MfaError::NotEnrolled)?;
+        let cred = credentials
             .iter_mut()
             .find(|c| c.credential_id == assertion.credential_id)
             .ok_or(MfaError::InvalidCode)?;

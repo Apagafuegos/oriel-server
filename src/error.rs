@@ -14,8 +14,16 @@ pub enum ApiError {
     #[error("unauthorized")]
     Unauthorized,
 
+    /// The device was signed out: its data should go too.
+    #[error("device signed out")]
+    DeviceRevoked,
+
     #[error("forbidden")]
     Forbidden,
+
+    /// A request the caller can do something about, named by `reason`.
+    #[error("refused: {reason}")]
+    Refused { reason: &'static str },
 
     #[error("not found")]
     NotFound,
@@ -59,6 +67,18 @@ impl IntoResponse for ApiError {
                 "unauthorized",
                 "authentication required".to_owned(),
                 None,
+            ),
+            Self::DeviceRevoked => (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "this device was signed out".to_owned(),
+                Some(serde_json::json!({ "reason": "device_revoked" })),
+            ),
+            Self::Refused { reason } => (
+                StatusCode::FORBIDDEN,
+                "refused",
+                "request refused".to_owned(),
+                Some(serde_json::json!({ "reason": reason })),
             ),
             Self::Forbidden => (
                 StatusCode::FORBIDDEN,

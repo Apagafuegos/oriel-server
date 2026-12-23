@@ -117,9 +117,10 @@ impl SyncHub {
         sent
     }
 
-    /// Immediately disconnects every live connection of `(user_id, device_id)`,
-    /// returning the number of connections revoked.
+    /// Immediately disconnects every live connection of `(user_id, device_id)`
+    /// and voids its tickets, returning the number of connections revoked.
     pub fn revoke_device(&self, user_id: Uuid, device_id: Uuid) -> usize {
+        self.tickets.revoke_device(user_id, device_id);
         let mut guard = self.lock();
         let targets: Vec<Uuid> = guard
             .iter()

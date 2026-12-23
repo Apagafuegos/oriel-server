@@ -27,6 +27,13 @@ const ACCESS_TOKEN_DOMAIN: &[u8] = b"pk-access-token-v1\0";
 /// Domain-separation prefix authenticated under the MFA challenge Ed25519 signature.
 const MFA_CHALLENGE_DOMAIN: &[u8] = b"pk-mfa-challenge-v1\0";
 
+/// Wire prefix and signing domain of a proof that the password was just entered.
+const PASSWORD_PROOF_PREFIX: &str = "v4.pkproof";
+const PASSWORD_PROOF_DOMAIN: &[u8] = b"pk-password-proof-v1\0";
+
+/// How long a password proof allows changes to the account.
+pub const PASSWORD_PROOF_TTL_SECS: i64 = 300;
+
 /// Maximum lifetime of an MFA challenge token (5 minutes).
 pub const MFA_CHALLENGE_TTL_SECS: i64 = 300;
 
@@ -61,8 +68,18 @@ pub struct MfaChallengeClaims {
     pub jti: Uuid,
 }
 
+/// Says that this device entered the account's password at `iat`.
+#[derive(Serialize, Deserialize)]
+struct PasswordProofClaims {
+    sub: Uuid,
+    dev: Uuid,
+    ep: i64,
+    iat: i64,
+    exp: i64,
+}
+
 /// Stateless Ed25519 token authority issuing and verifying short-lived access tokens
-/// (`<= 15 min`) and MFA challenge tokens with zero DB lookups on hot paths.
+/// (`<= 15 min`) and MFA challenge tokens.
 #[derive(Clone)]
 pub struct Ed25519TokenAuthority {
     seed: Zeroizing<[u8; 32]>,
@@ -207,6 +224,39 @@ impl Ed25519TokenAuthority {
         }
 
         Ok(claims)
+    }
+
+    /// Proof that `principal` has just entered the password.
+    pub fn issue_password_proof(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        now_unix_secs: i64,
+    ) -> Result<String, AuthError> {
+        let claims = PasswordProofClaims {
+            sub: principal.user_id,
+            dev: principal.device_id,
+            ep: principal.auth_epoch,
+            iat: now_unix_secs,
+            exp: now_unix_secs.saturating_add(PASSWORD_PROOF_TTL_SECS),
+        };
+        self.sign_envelope(PASSWORD_PROOF_PREFIX, PASSWORD_PROOF_DOMAIN, &claims)
+    }
+
+    /// Accepts a proof only from the session that earned it.
+    pub fn verify_password_proof(
+        &self,
+        proof: &str,
+        principal: &AuthenticatedPrincipal,
+        now_unix_secs: i64,
+    ) -> Result<(), AuthError> {
+        let claims: PasswordProofClaims =
+            self.verify_envelope(proof, PASSWORD_PROOF_PREFIX, PASSWORD_PROOF_DOMAIN)?;
+        let same = claims.sub == principal.user_id
+            && claims.dev == principal.device_id
+            && claims.ep == principal.auth_epoch;
+        let valid = claims.iat <= now_unix_secs.saturating_add(MAX_CLOCK_SKEW_SECS)
+            && now_unix_secs < claims.exp;
+        (same && valid).then_some(()).ok_or(AuthError::InvalidToken)
     }
 
     fn sign_envelope<T: Serialize>(

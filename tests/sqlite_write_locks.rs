@@ -49,6 +49,7 @@ async fn create_user(pool: &SqlitePool) -> TestResult<Uuid> {
             public_ed25519: vec![1],
             public_mldsa65: vec![1],
             auth_epoch: 1,
+            wrapped_keypair: None,
             mfa_totp_encrypted: None,
             quota_bytes: 1_073_741_824,
             created_at: NOW_MS,
@@ -93,28 +94,28 @@ async fn devices_and_refresh_tokens() -> TestResult {
                 revoked_at: None,
                 created_at: NOW_MS,
             };
-            let family_id = Uuid::new_v4();
             let hash = |round: u8| {
                 let mut hash = [round; 32];
                 hash[0] = writer;
                 hash
             };
-            repo.ensure_device(&device).await?;
-            repo.issue_refresh_token(&RefreshTokenRecord {
+            let token = |token_hash| RefreshTokenRecord {
                 id: Uuid::new_v4(),
                 user_id,
                 device_id,
-                family_id,
+                family_id: Uuid::new_v4(),
                 generation: 1,
-                token_hash: hash(0),
+                token_hash,
                 expires_at: NOW_MS + MS_PER_HOUR,
                 used_at: None,
                 revoked_at: None,
                 created_at: NOW_MS,
-            })
-            .await?;
+            };
+            assert!(repo.open_session(&device, &token(hash(0)), 1).await?);
             for round in 0..ROUNDS {
-                repo.ensure_device(&device).await?;
+                let mut other = hash(round);
+                other[1] = 0xff;
+                assert!(repo.open_session(&device, &token(other), 1).await?);
                 let outcome = repo
                     .rotate_refresh_token(
                         &hash(round),
