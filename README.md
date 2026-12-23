@@ -15,3 +15,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+## License
+
+[MIT](LICENSE). Parts by others keep their own licenses.
