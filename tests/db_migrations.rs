@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use pk_server::db::{POSTGRES_MIGRATOR, SQLITE_MIGRATOR, connect_sqlite};
+use oriel_server::db::{POSTGRES_MIGRATOR, SQLITE_MIGRATOR, connect_sqlite};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -35,7 +35,7 @@ const EXPECTED_INDEXES: [&str; 5] = [
 #[tokio::test]
 async fn sqlite_migrations_enable_wal_foreign_keys_and_create_all_tables() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let db_path = dir.path().join("pk-server-test.db");
+    let db_path = dir.path().join("oriel-server-test.db");
     let url = format!("sqlite://{}", db_path.display());
 
     let pool = connect_sqlite(&url).await?;

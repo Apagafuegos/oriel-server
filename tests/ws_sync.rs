@@ -14,7 +14,7 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::StreamExt;
-use pk_server::ws::{
+use oriel_server::ws::{
     DEFAULT_TICKET_TTL, NoopPushNotifier, PushNotifier, PushWakeup, SyncEvent, SyncHub,
     UnifiedPushNotifier, WsTicketPrincipal, WsTicketStore, ws_handler,
 };

@@ -16,7 +16,7 @@ use axum::{
 };
 use bytes::Bytes as ChunkBytes;
 use futures_util::StreamExt;
-use pk_server::blob::{
+use oriel_server::blob::{
     BlobError, BlobStore, ByteStream, FsBlobStore, S3BlobStore, S3Config, StoredBlob,
     check_user_quota, validate_blob_key,
 };
@@ -256,7 +256,7 @@ async fn s3_blob_store_sigv4_put_get_exists_delete_against_mock_server() -> Test
     let config = S3Config {
         endpoint: format!("http://{addr}"),
         region: "us-east-1".to_owned(),
-        bucket: "pk-attachments".to_owned(),
+        bucket: "oriel-attachments".to_owned(),
         access_key_id: "AKIAIOSFODNN7EXAMPLE".to_owned(),
         secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_owned(),
     };

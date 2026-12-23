@@ -44,7 +44,7 @@ impl HibpProxy {
         let client = reqwest::Client::builder()
             .timeout(HIBP_TIMEOUT)
             .connect_timeout(HIBP_TIMEOUT)
-            .user_agent("pk-server-hibp-proxy/0.1")
+            .user_agent("oriel-server-hibp-proxy/0.1")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 

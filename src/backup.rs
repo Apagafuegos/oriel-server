@@ -33,6 +33,7 @@ const KEY_FILES: [&str; 3] = [OPAQUE_KEY_FILE, TOKEN_KEY_FILE, MFA_KEY_FILE];
 const DATABASE_FILE: &str = "pk.db";
 const MANIFEST_FILE: &str = "manifest.json";
 const LOCK_FILE: &str = "server.lock";
+/// From before the server was called Oriel. Older backups must still be found and cleaned up.
 const PREFIX: &str = "pk-backup-";
 const UNFINISHED: &str = ".partial";
 const TIME_FORMAT: &str = "%Y%m%dT%H%M%S%3fZ";
@@ -56,11 +57,11 @@ pub enum BackupError {
     NotABackup(PathBuf),
     #[error("{0} is damaged or was changed after the backup")]
     Changed(PathBuf),
-    #[error("this backup was made by a newer version of pk-server")]
+    #[error("this backup was made by a newer version of oriel-server")]
     TooNew,
-    #[error("this backup is of a {0} server, but PK_DATABASE_URL names another kind")]
+    #[error("this backup is of a {0} server, but ORIEL_DATABASE_URL names another kind")]
     OtherDatabase(String),
-    #[error("pk-server is running with this data folder; stop it first")]
+    #[error("oriel-server is running with this data folder; stop it first")]
     ServerRunning,
     #[error("the database is not a file, so there is nothing to back up")]
     NoDatabaseFile,

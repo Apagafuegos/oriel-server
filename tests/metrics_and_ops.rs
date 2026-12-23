@@ -16,7 +16,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use http_body_util::BodyExt;
-use pk_server::{
+use oriel_server::{
     app::{AppState, build_router},
     config::Config,
     db::connect_sqlite,
@@ -27,9 +27,9 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn test_config(database_url: &str, data_dir: &str) -> Result<Config, Box<dyn std::error::Error>> {
     let mut vars = BTreeMap::new();
-    vars.insert("PK_LISTEN_ADDR".to_owned(), "127.0.0.1:8443".to_owned());
-    vars.insert("PK_DATABASE_URL".to_owned(), database_url.to_owned());
-    vars.insert("PK_DATA_DIR".to_owned(), data_dir.to_owned());
+    vars.insert("ORIEL_LISTEN_ADDR".to_owned(), "127.0.0.1:8443".to_owned());
+    vars.insert("ORIEL_DATABASE_URL".to_owned(), database_url.to_owned());
+    vars.insert("ORIEL_DATA_DIR".to_owned(), data_dir.to_owned());
     Ok(Config::from_map(&vars)?)
 }
 
@@ -48,7 +48,7 @@ async fn body_text(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Extracts the value of a bare Prometheus sample line, e.g. `pk_server_ready 1`.
+/// Extracts the value of a bare Prometheus sample line, e.g. `oriel_server_ready 1`.
 fn metric_value(body: &str, metric: &str) -> Result<f64, Box<dyn std::error::Error>> {
     let prefix = format!("{metric} ");
     let line = body
@@ -73,7 +73,7 @@ fn read_artifact(relative: &str) -> Result<String, Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn metrics_endpoint_exposes_prometheus_gauges_and_counters() -> TestResult {
-    let state = AppState::new(test_config("sqlite::memory:", "/tmp/pk-metrics-test")?);
+    let state = AppState::new(test_config("sqlite::memory:", "/tmp/oriel-metrics-test")?);
     let app = build_router(state.clone());
 
     // /healthz must succeed and be counted by the response counter.
@@ -95,15 +95,15 @@ async fn metrics_endpoint_exposes_prometheus_gauges_and_counters() -> TestResult
 
     let body = body_text(metrics).await?;
     assert!(
-        body.contains("pk_server_ready 1"),
+        body.contains("oriel_server_ready 1"),
         "ready gauge missing from body:\n{body}"
     );
     assert!(
-        body.contains("pk_server_ws_active_connections 0"),
+        body.contains("oriel_server_ws_active_connections 0"),
         "ws gauge missing from body:\n{body}"
     );
     assert!(
-        metric_value(&body, "pk_server_http_requests_total")? >= 1.0,
+        metric_value(&body, "oriel_server_http_requests_total")? >= 1.0,
         "request counter did not advance:\n{body}"
     );
 
@@ -113,7 +113,7 @@ async fn metrics_endpoint_exposes_prometheus_gauges_and_counters() -> TestResult
     assert_eq!(not_ready.status(), StatusCode::OK);
     let not_ready_body = body_text(not_ready).await?;
     assert!(
-        not_ready_body.contains("pk_server_ready 0"),
+        not_ready_body.contains("oriel_server_ready 0"),
         "ready gauge did not flip to 0:\n{not_ready_body}"
     );
 
@@ -170,7 +170,7 @@ fn packaging_artifacts_enforce_non_root_and_hardening() -> TestResult {
         "Dockerfile must pin the distroless cc-debian12 nonroot image"
     );
     assert!(
-        dockerfile.contains("cargo build --release --locked --bin pk-server"),
+        dockerfile.contains("cargo build --release --locked --bin oriel-server"),
         "Dockerfile must build the release binary with --locked"
     );
 
@@ -201,12 +201,12 @@ fn packaging_artifacts_enforce_non_root_and_hardening() -> TestResult {
         "docker-compose.yml postgres service needs a healthcheck"
     );
 
-    let unit = read_artifact("deploy/pk-server.service")?;
+    let unit = read_artifact("deploy/oriel-server.service")?;
     for expected in [
         "ProtectSystem=strict",
         "NoNewPrivileges=true",
         "DynamicUser=yes",
-        "StateDirectory=pk-server",
+        "StateDirectory=oriel-server",
         "PrivateTmp=true",
         "MemoryDenyWriteExecute=true",
         "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
@@ -217,12 +217,12 @@ fn packaging_artifacts_enforce_non_root_and_hardening() -> TestResult {
 
     let env_example = read_artifact(".env.example")?;
     for expected in [
-        "PK_LISTEN_ADDR",
-        "PK_DATA_DIR",
-        "PK_DATABASE_URL",
-        "PK_ALLOW_INSECURE_HTTP",
-        "PK_TLS_CERT_PATH",
-        "PK_LOG_LEVEL",
+        "ORIEL_LISTEN_ADDR",
+        "ORIEL_DATA_DIR",
+        "ORIEL_DATABASE_URL",
+        "ORIEL_ALLOW_INSECURE_HTTP",
+        "ORIEL_TLS_CERT_PATH",
+        "ORIEL_LOG_LEVEL",
     ] {
         assert!(
             env_example.contains(expected),

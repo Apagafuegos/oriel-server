@@ -1,5 +1,5 @@
 //! `/api/v1/account/*` over HTTP: password change, two-step sign-in and
-//! devices. Runs on SQLite, and on PostgreSQL when `PK_TEST_POSTGRES_URL` is set.
+//! devices. Runs on SQLite, and on PostgreSQL when `ORIEL_TEST_POSTGRES_URL` is set.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -10,13 +10,13 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http_body_util::BodyExt;
-use pk_crypto::{
+use oriel_crypto::{
     AccountWrap, ClientLoginComplete, ClientLoginStarted, ClientRegistrationStarted,
     ED25519_PUBLIC_KEY_LEN, HybridLoginConfirmed, HybridLoginResponse, HybridRegistrationResponse,
     KdfParams, MIN_KDF_MEMORY_KIB, MIN_KDF_PARALLELISM, MLDSA65_PUBLIC_KEY_LEN, MasterPassword,
     OpaqueServerSetup, UserKey, XWING_PUBLIC_KEY_LEN,
 };
-use pk_server::{
+use oriel_server::{
     app::{AppState, build_router},
     auth::{
         mfa::{compute_totp_code, format_totp_code},
@@ -43,7 +43,7 @@ const NEW_PASSWORD: &str = "seven quiet otters";
 struct Server {
     router: Router,
     vault: Arc<dyn VaultRepository>,
-    hub: pk_server::ws::SyncHub,
+    hub: oriel_server::ws::SyncHub,
     email: String,
     _dir: TempDir,
 }
@@ -64,7 +64,7 @@ struct Backend {
 /// The same server on every database at hand, each with its own new account.
 async fn servers() -> TestResult<Vec<Server>> {
     let mut servers = vec![server(None, |auth| auth, 1_000).await?];
-    if let Ok(url) = std::env::var("PK_TEST_POSTGRES_URL")
+    if let Ok(url) = std::env::var("ORIEL_TEST_POSTGRES_URL")
         && !url.trim().is_empty()
     {
         servers.push(server(Some(&url), |auth| auth, 1_000).await?);
@@ -101,7 +101,10 @@ async fn server(
         max_requests,
         ..RateLimitPolicy::default()
     };
-    let vars = BTreeMap::from([("PK_DATA_DIR".to_owned(), dir.path().display().to_string())]);
+    let vars = BTreeMap::from([(
+        "ORIEL_DATA_DIR".to_owned(),
+        dir.path().display().to_string(),
+    )]);
     let state = AppState::new(Config::from_map(&vars)?)
         .with_repositories(Arc::clone(&backend.vault), backend.sends);
     let hub = state.sync_hub.clone();

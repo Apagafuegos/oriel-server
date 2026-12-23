@@ -247,15 +247,15 @@ async fn metrics(State(state): State<AppState>) -> axum::response::Response {
     let active_ws = state.sync_hub.active_connections();
     let requests = state.http_requests_total();
     let body = format!(
-        "# HELP pk_server_ready Whether pk-server is ready to serve traffic (1 = ready, 0 = not ready)\n\
-         # TYPE pk_server_ready gauge\n\
-         pk_server_ready {ready}\n\
-         # HELP pk_server_ws_active_connections Number of active authenticated WebSocket sync connections\n\
-         # TYPE pk_server_ws_active_connections gauge\n\
-         pk_server_ws_active_connections {active_ws}\n\
-         # HELP pk_server_http_requests_total Total HTTP responses served by pk-server\n\
-         # TYPE pk_server_http_requests_total counter\n\
-         pk_server_http_requests_total {requests}\n"
+        "# HELP oriel_server_ready Whether oriel-server is ready to serve traffic (1 = ready, 0 = not ready)\n\
+         # TYPE oriel_server_ready gauge\n\
+         oriel_server_ready {ready}\n\
+         # HELP oriel_server_ws_active_connections Number of active authenticated WebSocket sync connections\n\
+         # TYPE oriel_server_ws_active_connections gauge\n\
+         oriel_server_ws_active_connections {active_ws}\n\
+         # HELP oriel_server_http_requests_total Total HTTP responses served by oriel-server\n\
+         # TYPE oriel_server_http_requests_total counter\n\
+         oriel_server_http_requests_total {requests}\n"
     );
 
     let mut resp = (axum::http::StatusCode::OK, body).into_response();
@@ -343,7 +343,7 @@ pub fn build_router(state: AppState) -> Router {
 
     // Apply JSON body limit to standard API routes, then merge streaming
     // attachment routes outside it so large encrypted uploads stream up to
-    // `PK_MAX_ATTACHMENT_BYTES` without hitting the 2 MiB JSON cap.
+    // `ORIEL_MAX_ATTACHMENT_BYTES` without hitting the 2 MiB JSON cap.
     router = router.layer(RequestBodyLimitLayer::new(max_body_bytes));
 
     if let Some(attachment_routes) = attachment_routes {

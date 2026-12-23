@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# pk-server multi-stage build.
+# oriel-server multi-stage build.
 #
 # Stage 1 compiles a static-ish release binary against aws-lc-sys (needs cmake +
 # clang). Dependencies are built once against a stub crate so that source-only
@@ -22,13 +22,13 @@ COPY migrations ./migrations
 RUN mkdir -p src \
     && printf 'fn main() {}\n' > src/main.rs \
     && printf '\n' > src/lib.rs \
-    && cargo build --release --locked --bin pk-server \
+    && cargo build --release --locked --bin oriel-server \
     && rm -rf src
 
 # Real sources.
 COPY src ./src
 RUN touch src/main.rs src/lib.rs \
-    && cargo build --release --locked --bin pk-server \
+    && cargo build --release --locked --bin oriel-server \
     && mkdir /data
 
 # ---------- Stage 2: runtime ----------
@@ -36,14 +36,11 @@ FROM gcr.io/distroless/cc-debian12:nonroot
 
 USER nonroot:nonroot
 
-COPY --from=builder /app/target/release/pk-server /usr/local/bin/pk-server
+COPY --from=builder /app/target/release/oriel-server /usr/local/bin/oriel-server
 
 # A new volume takes over the owner of this directory. Without it, only root could write there.
 COPY --from=builder --chown=nonroot:nonroot /data /data
 VOLUME ["/data"]
 EXPOSE 8443
 
-ENV PK_DATA_DIR=/data \
-    PK_DATABASE_URL=sqlite:///data/pk.db?mode=rwc
-
-ENTRYPOINT ["/usr/local/bin/pk-server"]
+ENTRYPOINT ["/usr/local/bin/oriel-server"]

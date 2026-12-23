@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, fs, path::Path};
 
-use pk_server::{
+use oriel_server::{
     backup::{self, BackupError, DataDirLock},
     config::Config,
     db::{SqliteRepo, UpsertVaultItem, UserRecord, VaultRepository, connect_sqlite},
@@ -14,9 +14,9 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn config(dir: &Path) -> TestResult<Config> {
     Ok(Config::from_map(&BTreeMap::from([
-        ("PK_DATA_DIR".to_owned(), dir.display().to_string()),
+        ("ORIEL_DATA_DIR".to_owned(), dir.display().to_string()),
         (
-            "PK_DATABASE_URL".to_owned(),
+            "ORIEL_DATABASE_URL".to_owned(),
             format!("sqlite://{}?mode=rwc", dir.join("vault.db").display()),
         ),
     ]))?)

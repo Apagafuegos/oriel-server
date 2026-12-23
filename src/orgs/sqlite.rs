@@ -1,7 +1,7 @@
 //! SQLite implementation of [`OrgRepository`] enforcing hybrid admin signatures,
 //! collection RBAC, and the Emergency Access wait-period state machine.
 
-use pk_crypto::XWING_CIPHERTEXT_LEN;
+use oriel_crypto::XWING_CIPHERTEXT_LEN;
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 

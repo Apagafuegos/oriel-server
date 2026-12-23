@@ -16,7 +16,7 @@ use std::{
 
 use axum::{Router, routing::get};
 use futures_util::{StreamExt, future::join_all};
-use pk_server::{
+use oriel_server::{
     db::{SqliteRepo, UpsertVaultItem, UserRecord, VaultRepository, connect_sqlite},
     ws::{DEFAULT_TICKET_TTL, SyncEvent, SyncHub, ws_handler},
 };
@@ -386,7 +386,7 @@ async fn load_bench_1000_ws_and_100_writes_per_sec() -> TestResult {
 
     let status = |ok: bool| if ok { "PASS" } else { "FAIL" };
     println!();
-    println!("=== pk-server load & performance benchmark (Task 5.3) ===");
+    println!("=== oriel-server load & performance benchmark (Task 5.3) ===");
     println!(
         "{:<24} {:>14} {:>14} {:>6}",
         "metric", "measured", "budget", "status"

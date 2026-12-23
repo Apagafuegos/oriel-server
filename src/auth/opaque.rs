@@ -17,7 +17,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ipnet::IpNet;
-use pk_crypto::{
+use oriel_crypto::{
     ED25519_PUBLIC_KEY_LEN, HybridLoginFinish, HybridLoginStart, HybridRegistrationFinish,
     HybridRegistrationStart, KdfParams, MLDSA65_PUBLIC_KEY_LEN, OpaqueServerRecord,
     OpaqueServerSetup, ServerLoginStarted, XWING_PUBLIC_KEY_LEN,
@@ -344,7 +344,7 @@ pub struct KdfParamsRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct KdfParamsResponse {
-    /// Standard base64 of the canonical 13-byte `pk_crypto::KdfParams`.
+    /// Standard base64 of the canonical 13-byte `oriel_crypto::KdfParams`.
     pub kdf_params: String,
 }
 

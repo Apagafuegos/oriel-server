@@ -13,8 +13,8 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
-use pk_crypto::{ED25519_PUBLIC_KEY_LEN, HybridSigningKey, XWingSecretKey};
-use pk_server::{
+use oriel_crypto::{ED25519_PUBLIC_KEY_LEN, HybridSigningKey, XWingSecretKey};
+use oriel_server::{
     agents::{
         AGENT_REVOCATION_SIG_CONTEXT, AgentError, AgentPrincipalDto, AgentRepository,
         AgentRouterState, GENESIS_AUDIT_HASH, GrlResponse, SqliteAgentRepo, agent_router,

@@ -110,7 +110,7 @@ impl IconProxy {
                 .timeout(FETCH_TIMEOUT)
                 .connect_timeout(FETCH_TIMEOUT)
                 .resolve(&host, pinned_addr)
-                .user_agent("pk-server-icon-proxy/0.1")
+                .user_agent("oriel-server-icon-proxy/0.1")
                 .build()
                 .map_err(|err| SsrfError::Upstream(err.to_string()))?;
 

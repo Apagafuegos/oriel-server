@@ -6,7 +6,7 @@ pub mod sqlite;
 
 pub use sqlite::SqliteOrgRepo;
 
-use pk_crypto::{
+use oriel_crypto::{
     ED25519_PUBLIC_KEY_LEN, HYBRID_SIG_SUITE_V1, HYBRID_VERIFYING_KEY_LEN, HybridSignature,
     HybridVerifyingKey, MLDSA65_PUBLIC_KEY_LEN, XWING_CIPHERTEXT_LEN,
 };

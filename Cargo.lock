@@ -674,6 +674,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
 dependencies = [
+ "pkcs8 0.11.0",
  "signature 3.0.0",
 ]
 
@@ -685,7 +686,9 @@ checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
  "curve25519-dalek 5.1.0",
  "ed25519",
+ "serde",
  "sha2 0.11.3",
+ "signature 3.0.0",
  "subtle",
  "zeroize",
 ]
@@ -1700,6 +1703,81 @@ dependencies = [
 ]
 
 [[package]]
+name = "oriel-crypto"
+version = "0.5.0"
+source = "git+https://github.com/Apagafuegos/oriel-core.git?rev=50a1d670c8a3981add075663d490d7ca2dadc9ca#50a1d670c8a3981add075663d490d7ca2dadc9ca"
+dependencies = [
+ "argon2",
+ "blake2",
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "hkdf 0.13.0",
+ "hmac 0.13.0",
+ "libc",
+ "minicbor",
+ "ml-dsa",
+ "ml-kem",
+ "opaque-ke",
+ "sha2 0.10.9",
+ "sha2 0.11.3",
+ "sha3",
+ "subtle",
+ "thiserror",
+ "unicode-normalization",
+ "windows-sys 0.61.2",
+ "x-wing",
+ "zeroize",
+]
+
+[[package]]
+name = "oriel-server"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "aws-lc-rs",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "ed25519-dalek",
+ "futures-util",
+ "getrandom 0.4.4",
+ "hex",
+ "hmac 0.12.1",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "lru",
+ "oriel-crypto",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "sqlx",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1777,81 +1855,6 @@ name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
-
-[[package]]
-name = "pk-crypto"
-version = "0.1.0"
-source = "git+https://github.com/Apagafuegos/pk-core.git?rev=c3e12aac387c8f0a8b5b652edc2b006b0a184085#c3e12aac387c8f0a8b5b652edc2b006b0a184085"
-dependencies = [
- "argon2",
- "blake2",
- "chacha20poly1305",
- "ed25519-dalek",
- "getrandom 0.4.4",
- "hkdf 0.13.0",
- "hmac 0.13.0",
- "libc",
- "minicbor",
- "ml-dsa",
- "ml-kem",
- "opaque-ke",
- "sha2 0.10.9",
- "sha2 0.11.3",
- "sha3",
- "subtle",
- "thiserror",
- "unicode-normalization",
- "windows-sys 0.61.2",
- "x-wing",
- "zeroize",
-]
-
-[[package]]
-name = "pk-server"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "aws-lc-rs",
- "axum",
- "base64 0.22.1",
- "bytes",
- "chrono",
- "ed25519-dalek",
- "futures-util",
- "getrandom 0.4.4",
- "hex",
- "hmac 0.12.1",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "ipnet",
- "lru",
- "pk-crypto",
- "rcgen",
- "reqwest",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.10.9",
- "sqlx",
- "subtle",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
- "tokio-util",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
- "zeroize",
-]
 
 [[package]]
 name = "pkcs1"

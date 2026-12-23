@@ -1,10 +1,10 @@
 //! Shared behavioural contract for every [`VaultRepository`] backend.
 //!
 //! The same suite runs against SQLite (always) and PostgreSQL (when
-//! `PK_TEST_POSTGRES_URL` is set), so both backends are pinned to identical
+//! `ORIEL_TEST_POSTGRES_URL` is set), so both backends are pinned to identical
 //! optimistic-concurrency and revision-allocation semantics.
 
-use pk_server::db::{
+use oriel_server::db::{
     DbError, NewAuditEvent, PostgresRepo, SqliteRepo, UpsertFolder, UpsertVaultItem, UserRecord,
     VaultRepository, connect_postgres, connect_sqlite,
 };
@@ -335,7 +335,7 @@ async fn sqlite_repo_contract() -> TestResult {
 
 #[tokio::test]
 async fn postgres_repo_contract() -> TestResult {
-    let Ok(url) = std::env::var("PK_TEST_POSTGRES_URL") else {
+    let Ok(url) = std::env::var("ORIEL_TEST_POSTGRES_URL") else {
         return Ok(());
     };
     if url.trim().is_empty() {
