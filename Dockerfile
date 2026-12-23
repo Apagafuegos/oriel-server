@@ -28,7 +28,8 @@ RUN mkdir -p src \
 # Real sources.
 COPY src ./src
 RUN touch src/main.rs src/lib.rs \
-    && cargo build --release --locked --bin pk-server
+    && cargo build --release --locked --bin pk-server \
+    && mkdir /data
 
 # ---------- Stage 2: runtime ----------
 FROM gcr.io/distroless/cc-debian12:nonroot
@@ -37,6 +38,8 @@ USER nonroot:nonroot
 
 COPY --from=builder /app/target/release/pk-server /usr/local/bin/pk-server
 
+# A new volume takes over the owner of this directory. Without it, only root could write there.
+COPY --from=builder --chown=nonroot:nonroot /data /data
 VOLUME ["/data"]
 EXPOSE 8443
 
