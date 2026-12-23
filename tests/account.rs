@@ -312,6 +312,17 @@ impl Server {
         proof: &str,
         password: &str,
     ) -> TestResult<(StatusCode, Value)> {
+        let body = self.prepare_change(session, proof, password).await?;
+        self.finish_change(session, body).await
+    }
+
+    /// Everything up to the request that makes the change, and its body.
+    async fn prepare_change(
+        &self,
+        session: &Session,
+        proof: &str,
+        password: &str,
+    ) -> TestResult<Value> {
         let password = MasterPassword::new(password)?;
         let (client, start) = ClientRegistrationStarted::start(&self.email, &password, kdf()?)?;
         let token = Some(session.access.as_str());
@@ -325,16 +336,21 @@ impl Server {
         let response = HybridRegistrationResponse::from_bytes(&bytes(&answer, "message")?)?;
         let done = client.finish(&password, &response)?;
         let wrap = AccountWrap::seal(done.export_key(), &self.email, &session.user_key)?;
-        self.post(
-            "/api/v1/account/password/finish",
-            token,
-            json!({
-                "proof": proof,
-                "message": STANDARD.encode(done.finish_message().to_bytes().expose()),
-                "account_wrap": STANDARD.encode(wrap.to_bytes()),
-            }),
-        )
-        .await
+        Ok(json!({
+            "proof": proof,
+            "message": STANDARD.encode(done.finish_message().to_bytes().expose()),
+            "account_wrap": STANDARD.encode(wrap.to_bytes()),
+        }))
+    }
+
+    async fn finish_change(
+        &self,
+        session: &Session,
+        body: Value,
+    ) -> TestResult<(StatusCode, Value)> {
+        let token = Some(session.access.as_str());
+        self.post("/api/v1/account/password/finish", token, body)
+            .await
     }
 
     async fn sync(&self, token: &str) -> TestResult<StatusCode> {
@@ -615,9 +631,17 @@ async fn a_password_change_is_all_or_nothing() -> TestResult {
     for server in servers().await? {
         let session = server.sign_in(PASSWORD).await?;
         let proof = server.proof(&session, PASSWORD).await?.ok_or("proof")?;
+        // Both are ready before either is sent: once one has won, the session
+        // of the other could not even start.
+        let first = server
+            .prepare_change(&session, &proof, "first of two")
+            .await?;
+        let second = server
+            .prepare_change(&session, &proof, "second of two")
+            .await?;
         let (first, second) = tokio::join!(
-            server.change_password(&session, &proof, "first of two"),
-            server.change_password(&session, &proof, "second of two"),
+            server.finish_change(&session, first),
+            server.finish_change(&session, second),
         );
         let (first, second) = (first?.0, second?.0);
         let winner = match (first.is_success(), second.is_success()) {
