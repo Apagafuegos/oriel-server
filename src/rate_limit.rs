@@ -1,5 +1,5 @@
 //! Sliding-window IP and account-bucket rate limiting with progressive backoff
-//! and spoof-resistant `X-Forwarded-For` extraction (`PK_TRUSTED_PROXIES`).
+//! and spoof-resistant `X-Forwarded-For` extraction (`ORIEL_TRUSTED_PROXIES`).
 
 use std::{
     collections::{HashMap, VecDeque},

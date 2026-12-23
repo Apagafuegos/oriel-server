@@ -3,7 +3,7 @@
 //! The suite drives the real [`access_send_handler`] over an Axum router backed
 //! by [`SqliteSendRepo`], so HTTP status codes, purge-on-exhaustion behaviour,
 //! and the password-verifier gate are all exercised end to end. A gated live
-//! contract run covers [`PostgresSendRepo`] when `PK_TEST_POSTGRES_URL` is set.
+//! contract run covers [`PostgresSendRepo`] when `ORIEL_TEST_POSTGRES_URL` is set.
 
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http_body_util::BodyExt;
-use pk_server::{
+use oriel_server::{
     db::{connect_postgres, connect_sqlite},
     sends::{
         AccessSendResponse, CreateSend, PostgresSendRepo, SendError, SendKind, SendRepository,
@@ -296,7 +296,7 @@ async fn postgres_send_repo_contract() -> TestResult {
     // Compile-time proof that the PostgreSQL backend implements the contract.
     assert_send_repository::<PostgresSendRepo>();
 
-    let Ok(url) = std::env::var("PK_TEST_POSTGRES_URL") else {
+    let Ok(url) = std::env::var("ORIEL_TEST_POSTGRES_URL") else {
         return Ok(());
     };
     if url.trim().is_empty() {

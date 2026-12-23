@@ -1,4 +1,4 @@
-# cargo-deny configuration for pk-server
+# cargo-deny configuration for oriel-server
 # https://embarkstudios.github.io/cargo-deny/
 
 [graph]

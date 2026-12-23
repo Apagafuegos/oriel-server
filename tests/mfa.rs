@@ -10,7 +10,7 @@ use aws_lc_rs::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer as _, SigningKey as Ed25519SigningKey};
-use pk_server::auth::mfa::{
+use oriel_server::auth::mfa::{
     MfaError, MfaService, TOTP_PERIOD_SECS, WebAuthnAlgorithm, WebAuthnAssertion,
     WebAuthnChallengeStore, WebAuthnCredential, compute_totp_code, format_totp_code,
     generate_recovery_codes, generate_totp_secret, hash_recovery_code, verify_totp_code,

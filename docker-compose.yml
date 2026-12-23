@@ -1,4 +1,4 @@
-# pk-server self-hosted deployment (default: embedded SQLite on a named volume).
+# oriel-server self-hosted deployment (default: embedded SQLite on a named volume).
 #
 #   docker compose up -d --build
 #
@@ -7,21 +7,21 @@
 #   docker compose --profile postgres up -d --build
 #
 # The container listens on 0.0.0.0:8443 without TLS, so it is expected to sit
-# behind a TLS-terminating reverse proxy (hence PK_ALLOW_INSECURE_HTTP=true).
+# behind a TLS-terminating reverse proxy (hence ORIEL_ALLOW_INSECURE_HTTP=true).
 # Terminate TLS inside the container instead by mounting a cert/key and setting
-# PK_TLS_CERT_PATH / PK_TLS_KEY_PATH, then dropping PK_ALLOW_INSECURE_HTTP.
+# ORIEL_TLS_CERT_PATH / ORIEL_TLS_KEY_PATH, then dropping ORIEL_ALLOW_INSECURE_HTTP.
 #
 # A backup is made every day in /data/backups. Copy them off this machine:
 #
-#   docker compose cp pk-server:/data/backups ./pk-backups
+#   docker compose cp oriel-server:/data/backups ./oriel-backups
 #
 # See "Backups" in README.md for restoring one.
 
 services:
-  pk-server:
+  oriel-server:
     build: .
-    image: pk-server:local
-    container_name: pk-server
+    image: oriel-server:local
+    container_name: oriel-server
     restart: unless-stopped
     read_only: true
     security_opt:
@@ -35,39 +35,40 @@ services:
     tmpfs:
       - /tmp:size=64m,noexec,nosuid
     environment:
-      PK_LISTEN_ADDR: 0.0.0.0:8443
-      PK_DATA_DIR: /data
-      PK_DATABASE_URL: sqlite:///data/pk.db?mode=rwc
-      PK_ALLOW_INSECURE_HTTP: "true"
-      PK_LOG_LEVEL: info
-      PK_LOG_FORMAT: json
-      PK_ICON_PROXY_ENABLED: "false"
-      PK_HIBP_PROXY_ENABLED: "false"
-      PK_BLOB_BACKEND: fs
+      ORIEL_LISTEN_ADDR: 0.0.0.0:8443
+      ORIEL_DATA_DIR: /data
+      ORIEL_DATABASE_URL: sqlite:///data/pk.db?mode=rwc
+      ORIEL_ALLOW_INSECURE_HTTP: "true"
+      ORIEL_LOG_LEVEL: info
+      ORIEL_LOG_FORMAT: json
+      ORIEL_ICON_PROXY_ENABLED: "false"
+      ORIEL_HIBP_PROXY_ENABLED: "false"
+      ORIEL_BLOB_BACKEND: fs
       # Set to "false" once everybody has an account.
-      PK_REGISTRATION_ENABLED: "true"
+      ORIEL_REGISTRATION_ENABLED: "true"
       # To use the postgres profile instead of SQLite:
-      # PK_DATABASE_URL: postgres://pk:pk@postgres:5432/pk
+      # ORIEL_DATABASE_URL: postgres://pk:pk@postgres:5432/pk
 
   # Optional backend, enabled with `--profile postgres`.
   postgres:
     profiles: ["postgres"]
     image: postgres:16-alpine
-    container_name: pk-postgres
+    container_name: oriel-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${PK_POSTGRES_USER:-pk}
-      POSTGRES_PASSWORD: ${PK_POSTGRES_PASSWORD:?Set PK_POSTGRES_PASSWORD in .env when using the postgres profile}
-      POSTGRES_DB: ${PK_POSTGRES_DB:-pk}
+      POSTGRES_USER: ${ORIEL_POSTGRES_USER:-${PK_POSTGRES_USER:-pk}}
+      POSTGRES_PASSWORD: ${ORIEL_POSTGRES_PASSWORD:-${PK_POSTGRES_PASSWORD:?Set ORIEL_POSTGRES_PASSWORD in .env when using the postgres profile}}
+      POSTGRES_DB: ${ORIEL_POSTGRES_DB:-${PK_POSTGRES_DB:-pk}}
     volumes:
       - pk-postgres:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${PK_POSTGRES_USER:-pk} -d ${PK_POSTGRES_DB:-pk}"]
+      test: ["CMD-SHELL", "pg_isready -U ${ORIEL_POSTGRES_USER:-${PK_POSTGRES_USER:-pk}} -d ${ORIEL_POSTGRES_DB:-${PK_POSTGRES_DB:-pk}}"]
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 10s
 
+# Named before Oriel. A new name would start with an empty vault.
 volumes:
   pk-data:
   pk-postgres:

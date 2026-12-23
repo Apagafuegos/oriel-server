@@ -9,7 +9,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use http_body_util::BodyExt;
-use pk_server::{
+use oriel_server::{
     app::{AppState, build_router},
     config::Config,
     telemetry::ScrubbingMakeWriter,
@@ -134,7 +134,7 @@ async fn tracing_scrubber_strips_headers_opaque_tokens_and_ciphertext() -> TestR
     let req = Request::builder()
         .uri("/healthz?ticket=SUPER_SECRET_WS_TICKET&since=7")
         .header(header::AUTHORIZATION, "Bearer TOP_SECRET_JWT_TOKEN")
-        .header(header::COOKIE, "pk_session=TOP_SECRET_COOKIE")
+        .header(header::COOKIE, "oriel_session=TOP_SECRET_COOKIE")
         .body(Body::empty())?;
 
     let resp = app.oneshot(req).await?;
@@ -144,7 +144,7 @@ async fn tracing_scrubber_strips_headers_opaque_tokens_and_ciphertext() -> TestR
         authorization = "Bearer SECOND_SECRET_TOKEN",
         cookie = "sid=SECOND_SECRET_COOKIE",
         ke1 = "OPAQUE_KE1_SECRET_HEX",
-        refresh_token = "PK_RT_SECRET_VALUE",
+        refresh_token = "ORIEL_RT_SECRET_VALUE",
         ciphertext = "ENCRYPTED_VAULT_BLOB_HEX",
         wrapped_dek = "WRAPPED_DEK_HEX",
         "simulated accidental sensitive log"
@@ -160,7 +160,7 @@ async fn tracing_scrubber_strips_headers_opaque_tokens_and_ciphertext() -> TestR
         "SECOND_SECRET_TOKEN",
         "SECOND_SECRET_COOKIE",
         "OPAQUE_KE1_SECRET_HEX",
-        "PK_RT_SECRET_VALUE",
+        "ORIEL_RT_SECRET_VALUE",
         "ENCRYPTED_VAULT_BLOB_HEX",
         "WRAPPED_DEK_HEX",
     ] {

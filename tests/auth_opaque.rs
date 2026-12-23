@@ -12,13 +12,13 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
-use pk_crypto::{
+use oriel_crypto::{
     AccountWrap, ClientLoginStarted, ClientRegistrationStarted, ED25519_PUBLIC_KEY_LEN,
     HybridLoginConfirmed, HybridLoginResponse, HybridRegistrationResponse, KdfParams,
     MIN_KDF_MEMORY_KIB, MIN_KDF_PARALLELISM, MLDSA65_PUBLIC_KEY_LEN, MasterPassword,
     OpaqueServerSetup, UserKey, XWING_PUBLIC_KEY_LEN,
 };
-use pk_server::{
+use oriel_server::{
     agents::{GENESIS_AUDIT_HASH, verify_audit_chain},
     app::{AppState, build_router},
     auth::{
@@ -58,7 +58,7 @@ async fn setup_test_app(
     TempDir,
     axum::Router,
     Arc<SqliteRepo>,
-    pk_server::ws::SyncHub,
+    oriel_server::ws::SyncHub,
     Ed25519TokenAuthority,
 )> {
     let dir = TempDir::new()?;
@@ -88,7 +88,10 @@ async fn setup_test_app(
     );
 
     let mut vars = BTreeMap::new();
-    vars.insert("PK_DATA_DIR".to_owned(), dir.path().display().to_string());
+    vars.insert(
+        "ORIEL_DATA_DIR".to_owned(),
+        dir.path().display().to_string(),
+    );
     let cfg = Config::from_map(&vars)?;
     let app_state = AppState::new(cfg).with_repositories(vault_repo.clone(), send_repo);
     let sync_hub = app_state.sync_hub.clone();

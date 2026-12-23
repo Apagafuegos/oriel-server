@@ -14,7 +14,7 @@ use axum::{
     routing::post,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use pk_crypto::{HybridSignature, HybridVerifyingKey};
+use oriel_crypto::{HybridSignature, HybridVerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 use thiserror::Error;

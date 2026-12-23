@@ -1,7 +1,7 @@
 use std::{path::Path, process::ExitCode, sync::Arc, time::Duration};
 
-use pk_crypto::OpaqueServerSetup;
-use pk_server::{
+use oriel_crypto::OpaqueServerSetup;
+use oriel_server::{
     app::{AppState, build_router, serve},
     auth::{
         opaque::AuthRouterState,
@@ -28,12 +28,12 @@ use pk_server::{
 use zeroize::Zeroizing;
 
 const USAGE: &str = "\
-Usage: pk-server [COMMAND]
+Usage: oriel-server [COMMAND]
 
-Without a command, the server starts. Settings come from PK_* variables.
+Without a command, the server starts. Settings come from ORIEL_* variables.
 
 Commands:
-  backup            Make a backup in PK_BACKUP_DIR now
+  backup            Make a backup in ORIEL_BACKUP_DIR now
   restore <FOLDER>  Put a backup in place of the current data. Stop the server first
   help              Show this text
   version           Show the version";
@@ -48,7 +48,7 @@ async fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         ["version" | "--version" | "-V"] => {
-            println!("pk-server {}", env!("CARGO_PKG_VERSION"));
+            println!("oriel-server {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
         [] | ["backup"] | ["restore", _] => {}
@@ -61,13 +61,13 @@ async fn main() -> ExitCode {
     let config = match Config::from_env() {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("pk-server configuration error: {err}");
+            eprintln!("oriel-server configuration error: {err}");
             return ExitCode::FAILURE;
         }
     };
 
     if let Err(err) = init_tracing(&config.log_level, config.log_format) {
-        eprintln!("pk-server telemetry initialization error: {err}");
+        eprintln!("oriel-server telemetry initialization error: {err}");
         return ExitCode::FAILURE;
     }
 
@@ -81,23 +81,23 @@ async fn main() -> ExitCode {
         listen_addr = %config.listen_addr,
         tls_enabled = config.tls.is_some(),
         database_backend = %config.database_backend(),
-        "starting pk-server"
+        "starting oriel-server"
     );
 
     if let Err(err) = std::fs::create_dir_all(&config.data_dir) {
-        tracing::error!(error = %err, "failed to create PK_DATA_DIR");
+        tracing::error!(error = %err, "failed to create ORIEL_DATA_DIR");
         return ExitCode::FAILURE;
     }
 
     let _data_dir_lock = match DataDirLock::shared(&config.data_dir) {
         Ok(lock) => Some(lock),
         Err(BackupError::ServerRunning) => {
-            tracing::error!("a restore is replacing the data in PK_DATA_DIR");
+            tracing::error!("a restore is replacing the data in ORIEL_DATA_DIR");
             return ExitCode::FAILURE;
         }
         // Some network drives have no locks. That only weakens a safeguard.
         Err(err) => {
-            tracing::warn!(error = %err, "failed to lock PK_DATA_DIR");
+            tracing::warn!(error = %err, "failed to lock ORIEL_DATA_DIR");
             None
         }
     };
@@ -204,11 +204,11 @@ async fn main() -> ExitCode {
     }
 
     if let Err(err) = serve_result {
-        tracing::error!(error = %err, "pk-server terminated with error");
+        tracing::error!(error = %err, "oriel-server terminated with error");
         return ExitCode::FAILURE;
     }
 
-    tracing::info!("pk-server stopped cleanly");
+    tracing::info!("oriel-server stopped cleanly");
     ExitCode::SUCCESS
 }
 

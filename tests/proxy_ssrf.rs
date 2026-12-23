@@ -17,7 +17,7 @@ use axum::{
     routing::get,
 };
 use http_body_util::BodyExt;
-use pk_server::{
+use oriel_server::{
     app::{AppState, build_router},
     config::Config,
     proxy::{

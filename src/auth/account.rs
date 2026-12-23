@@ -7,7 +7,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use pk_crypto::{HybridLoginFinish, HybridLoginStart, OpaqueServerRecord, ServerLoginStarted};
+use oriel_crypto::{HybridLoginFinish, HybridLoginStart, OpaqueServerRecord, ServerLoginStarted};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

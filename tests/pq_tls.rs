@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 
 use axum::{Router, extract::ConnectInfo, routing::get};
-use pk_server::{
+use oriel_server::{
     app::{AppState, build_router, serve_tls_listener},
     config::Config,
     tls::{load_tls_acceptor, pq_crypto_provider},

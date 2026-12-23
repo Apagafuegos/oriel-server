@@ -1,10 +1,10 @@
 [package]
-name = "pk-server"
+name = "oriel-server"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99.1"
 publish = false
-description = "Self-hosted zero-knowledge backend server for Password Keeper (pk)"
+description = "Self-hosted zero-knowledge backend server for Oriel"
 
 [dependencies]
 async-trait = "0.1"
@@ -23,7 +23,7 @@ hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 ipnet = "2"
 lru = "0.12"
-pk-crypto = { git = "https://github.com/Apagafuegos/pk-core.git", rev = "c3e12aac387c8f0a8b5b652edc2b006b0a184085" }
+oriel-crypto = { git = "https://github.com/Apagafuegos/oriel-core.git", rev = "50a1d670c8a3981add075663d490d7ca2dadc9ca" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "charset"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
 rustls-pki-types = { version = "1", features = ["std"] }

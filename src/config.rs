@@ -20,20 +20,20 @@ pub enum ConfigError {
     #[error("invalid value for {key}: {reason}")]
     InvalidValue { key: &'static str, reason: String },
 
-    #[error("TLS requires both PK_TLS_CERT_PATH and PK_TLS_KEY_PATH to be set together")]
+    #[error("TLS requires both ORIEL_TLS_CERT_PATH and ORIEL_TLS_KEY_PATH to be set together")]
     IncompleteTlsConfig,
 
     #[error(
-        "refusing to bind non-loopback address {addr} without TLS; set PK_TLS_CERT_PATH/PK_TLS_KEY_PATH or PK_ALLOW_INSECURE_HTTP=true behind a TLS-terminating reverse proxy"
+        "refusing to bind non-loopback address {addr} without TLS; set ORIEL_TLS_CERT_PATH/ORIEL_TLS_KEY_PATH or ORIEL_ALLOW_INSECURE_HTTP=true behind a TLS-terminating reverse proxy"
     )]
     InsecureNonLoopbackBind { addr: SocketAddr },
 
     #[error(
-        "PK_ACCESS_TOKEN_TTL_SECS ({secs}) must be between 60 and {MAX_ACCESS_TOKEN_TTL_SECS} seconds"
+        "ORIEL_ACCESS_TOKEN_TTL_SECS ({secs}) must be between 60 and {MAX_ACCESS_TOKEN_TTL_SECS} seconds"
     )]
     InvalidAccessTokenTtl { secs: u64 },
 
-    #[error("PK_DATABASE_URL must start with sqlite:// or postgres:// / postgresql://")]
+    #[error("ORIEL_DATABASE_URL must start with sqlite:// or postgres:// / postgresql://")]
     UnsupportedDatabaseUrl,
 }
 
@@ -126,22 +126,22 @@ impl fmt::Debug for Config {
 }
 
 impl Config {
-    /// Load configuration from process environment variables (`PK_*`).
+    /// Load configuration from process environment variables (`ORIEL_*`).
     pub fn from_env() -> Result<Self, ConfigError> {
-        let vars: BTreeMap<String, String> = std::env::vars().collect();
-        Self::from_map(&vars)
+        Self::from_map(&accept_former_names(std::env::vars().collect()))
     }
 
     /// Parse and validate configuration from an arbitrary key-value map (deterministic in tests).
     pub fn from_map(vars: &BTreeMap<String, String>) -> Result<Self, ConfigError> {
-        let listen_addr: SocketAddr = get_or_default(vars, "PK_LISTEN_ADDR", DEFAULT_LISTEN_ADDR)
-            .parse()
-            .map_err(|err| ConfigError::InvalidValue {
-                key: "PK_LISTEN_ADDR",
-                reason: format!("{err}"),
-            })?;
+        let listen_addr: SocketAddr =
+            get_or_default(vars, "ORIEL_LISTEN_ADDR", DEFAULT_LISTEN_ADDR)
+                .parse()
+                .map_err(|err| ConfigError::InvalidValue {
+                    key: "ORIEL_LISTEN_ADDR",
+                    reason: format!("{err}"),
+                })?;
 
-        let database_url = get_or_default(vars, "PK_DATABASE_URL", DEFAULT_DATABASE_URL);
+        let database_url = get_or_default(vars, "ORIEL_DATABASE_URL", DEFAULT_DATABASE_URL);
         if !database_url.starts_with("sqlite:")
             && !database_url.starts_with("postgres://")
             && !database_url.starts_with("postgresql://")
@@ -149,11 +149,11 @@ impl Config {
             return Err(ConfigError::UnsupportedDatabaseUrl);
         }
 
-        let data_dir = PathBuf::from(get_or_default(vars, "PK_DATA_DIR", DEFAULT_DATA_DIR));
+        let data_dir = PathBuf::from(get_or_default(vars, "ORIEL_DATA_DIR", DEFAULT_DATA_DIR));
 
         let tls = match (
-            get_non_empty(vars, "PK_TLS_CERT_PATH"),
-            get_non_empty(vars, "PK_TLS_KEY_PATH"),
+            get_non_empty(vars, "ORIEL_TLS_CERT_PATH"),
+            get_non_empty(vars, "ORIEL_TLS_KEY_PATH"),
         ) {
             (Some(cert), Some(key)) => Some(TlsConfig {
                 cert_path: PathBuf::from(cert),
@@ -163,23 +163,23 @@ impl Config {
             _ => return Err(ConfigError::IncompleteTlsConfig),
         };
 
-        let allow_insecure_http = parse_bool(vars, "PK_ALLOW_INSECURE_HTTP", false)?;
+        let allow_insecure_http = parse_bool(vars, "ORIEL_ALLOW_INSECURE_HTTP", false)?;
         if tls.is_none() && !listen_addr.ip().is_loopback() && !allow_insecure_http {
             return Err(ConfigError::InsecureNonLoopbackBind { addr: listen_addr });
         }
 
-        let trusted_proxies = parse_trusted_proxies(vars, "PK_TRUSTED_PROXIES")?;
-        let cors_allowed_origins = parse_csv(vars, "PK_CORS_ALLOWED_ORIGINS");
+        let trusted_proxies = parse_trusted_proxies(vars, "ORIEL_TRUSTED_PROXIES")?;
+        let cors_allowed_origins = parse_csv(vars, "ORIEL_CORS_ALLOWED_ORIGINS");
 
-        let max_body_bytes = parse_usize(vars, "PK_MAX_BODY_BYTES", DEFAULT_MAX_BODY_BYTES)?;
+        let max_body_bytes = parse_usize(vars, "ORIEL_MAX_BODY_BYTES", DEFAULT_MAX_BODY_BYTES)?;
         if max_body_bytes < 1024 {
             return Err(ConfigError::InvalidValue {
-                key: "PK_MAX_BODY_BYTES",
+                key: "ORIEL_MAX_BODY_BYTES",
                 reason: "must be at least 1024 bytes".to_owned(),
             });
         }
 
-        let blob_backend = match get_or_default(vars, "PK_BLOB_BACKEND", "fs")
+        let blob_backend = match get_or_default(vars, "ORIEL_BLOB_BACKEND", "fs")
             .to_ascii_lowercase()
             .as_str()
         {
@@ -187,7 +187,7 @@ impl Config {
             "s3" => BlobBackend::S3,
             other => {
                 return Err(ConfigError::InvalidValue {
-                    key: "PK_BLOB_BACKEND",
+                    key: "ORIEL_BLOB_BACKEND",
                     reason: format!("expected 'fs' or 's3', got '{other}'"),
                 });
             }
@@ -195,17 +195,17 @@ impl Config {
 
         let max_attachment_bytes = parse_u64(
             vars,
-            "PK_MAX_ATTACHMENT_BYTES",
+            "ORIEL_MAX_ATTACHMENT_BYTES",
             DEFAULT_MAX_ATTACHMENT_BYTES,
         )?;
-        let user_quota_bytes = parse_u64(vars, "PK_USER_QUOTA_BYTES", DEFAULT_USER_QUOTA_BYTES)?;
+        let user_quota_bytes = parse_u64(vars, "ORIEL_USER_QUOTA_BYTES", DEFAULT_USER_QUOTA_BYTES)?;
 
-        let icon_proxy_enabled = parse_bool(vars, "PK_ICON_PROXY_ENABLED", false)?;
-        let hibp_proxy_enabled = parse_bool(vars, "PK_HIBP_PROXY_ENABLED", false)?;
+        let icon_proxy_enabled = parse_bool(vars, "ORIEL_ICON_PROXY_ENABLED", false)?;
+        let hibp_proxy_enabled = parse_bool(vars, "ORIEL_HIBP_PROXY_ENABLED", false)?;
 
         let access_token_ttl_secs = parse_u64(
             vars,
-            "PK_ACCESS_TOKEN_TTL_SECS",
+            "ORIEL_ACCESS_TOKEN_TTL_SECS",
             DEFAULT_ACCESS_TOKEN_TTL_SECS,
         )?;
         if !(60..=MAX_ACCESS_TOKEN_TTL_SECS).contains(&access_token_ttl_secs) {
@@ -216,39 +216,39 @@ impl Config {
 
         let refresh_token_ttl_secs = parse_u64(
             vars,
-            "PK_REFRESH_TOKEN_TTL_SECS",
+            "ORIEL_REFRESH_TOKEN_TTL_SECS",
             DEFAULT_REFRESH_TOKEN_TTL_SECS,
         )?;
         if refresh_token_ttl_secs < access_token_ttl_secs {
             return Err(ConfigError::InvalidValue {
-                key: "PK_REFRESH_TOKEN_TTL_SECS",
-                reason: "must be >= PK_ACCESS_TOKEN_TTL_SECS".to_owned(),
+                key: "ORIEL_REFRESH_TOKEN_TTL_SECS",
+                reason: "must be >= ORIEL_ACCESS_TOKEN_TTL_SECS".to_owned(),
             });
         }
 
-        let registration_enabled = parse_bool(vars, "PK_REGISTRATION_ENABLED", true)?;
+        let registration_enabled = parse_bool(vars, "ORIEL_REGISTRATION_ENABLED", true)?;
 
-        let backup_dir = get_non_empty(vars, "PK_BACKUP_DIR")
+        let backup_dir = get_non_empty(vars, "ORIEL_BACKUP_DIR")
             .map_or_else(|| data_dir.join("backups"), PathBuf::from);
         let backup_interval = match parse_u64(
             vars,
-            "PK_BACKUP_INTERVAL_HOURS",
+            "ORIEL_BACKUP_INTERVAL_HOURS",
             DEFAULT_BACKUP_INTERVAL_HOURS,
         )? {
             0 => None,
             hours => Some(Duration::from_secs(hours.saturating_mul(60 * 60))),
         };
-        let backup_keep = parse_usize(vars, "PK_BACKUP_KEEP", DEFAULT_BACKUP_KEEP)?;
+        let backup_keep = parse_usize(vars, "ORIEL_BACKUP_KEEP", DEFAULT_BACKUP_KEEP)?;
         if backup_keep == 0 {
             return Err(ConfigError::InvalidValue {
-                key: "PK_BACKUP_KEEP",
-                reason: "must be at least 1; PK_BACKUP_INTERVAL_HOURS=0 turns backups off"
+                key: "ORIEL_BACKUP_KEEP",
+                reason: "must be at least 1; ORIEL_BACKUP_INTERVAL_HOURS=0 turns backups off"
                     .to_owned(),
             });
         }
 
-        let log_level = get_or_default(vars, "PK_LOG_LEVEL", "info");
-        let log_format = match get_or_default(vars, "PK_LOG_FORMAT", "json")
+        let log_level = get_or_default(vars, "ORIEL_LOG_LEVEL", "info");
+        let log_format = match get_or_default(vars, "ORIEL_LOG_FORMAT", "json")
             .to_ascii_lowercase()
             .as_str()
         {
@@ -256,7 +256,7 @@ impl Config {
             "pretty" => LogFormat::Pretty,
             other => {
                 return Err(ConfigError::InvalidValue {
-                    key: "PK_LOG_FORMAT",
+                    key: "ORIEL_LOG_FORMAT",
                     reason: format!("expected 'json' or 'pretty', got '{other}'"),
                 });
             }
@@ -294,6 +294,21 @@ impl Config {
             DatabaseBackend::Postgres
         }
     }
+}
+
+/// The server was called `pk-server` and read `PK_*`. Those settings still count, because ignoring
+/// one such as `PK_REGISTRATION_ENABLED=false` would open a server that its owner had closed.
+fn accept_former_names(mut vars: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let former: Vec<(String, String)> = vars
+        .iter()
+        .filter_map(|(key, value)| {
+            Some((format!("ORIEL_{}", key.strip_prefix("PK_")?), value.clone()))
+        })
+        .collect();
+    for (key, value) in former {
+        vars.entry(key).or_insert(value);
+    }
+    vars
 }
 
 fn get_non_empty<'a>(vars: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
@@ -425,6 +440,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn former_names_still_count_unless_the_new_one_is_set() -> Result<(), ConfigError> {
+        let vars = |pairs: &[(&str, &str)]| {
+            accept_former_names(
+                pairs
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .collect(),
+            )
+        };
+        let former = Config::from_map(&vars(&[("PK_REGISTRATION_ENABLED", "false")]))?;
+        assert!(!former.registration_enabled);
+        let both = Config::from_map(&vars(&[
+            ("PK_REGISTRATION_ENABLED", "true"),
+            ("ORIEL_REGISTRATION_ENABLED", "false"),
+        ]))?;
+        assert!(!both.registration_enabled);
+        Ok(())
+    }
+
+    #[test]
     fn default_config_is_valid_loopback_sqlite() -> Result<(), ConfigError> {
         let vars = BTreeMap::new();
         let cfg = Config::from_map(&vars)?;
@@ -439,27 +474,27 @@ mod tests {
     #[test]
     fn rejects_non_loopback_without_tls_unless_explicitly_allowed() {
         let mut vars = BTreeMap::new();
-        vars.insert("PK_LISTEN_ADDR".into(), "0.0.0.0:8443".into());
+        vars.insert("ORIEL_LISTEN_ADDR".into(), "0.0.0.0:8443".into());
         assert!(matches!(
             Config::from_map(&vars),
             Err(ConfigError::InsecureNonLoopbackBind { .. })
         ));
 
-        vars.insert("PK_ALLOW_INSECURE_HTTP".into(), "true".into());
+        vars.insert("ORIEL_ALLOW_INSECURE_HTTP".into(), "true".into());
         assert!(Config::from_map(&vars).is_ok());
     }
 
     #[test]
     fn rejects_partial_tls_and_excessive_access_ttl() {
         let mut vars = BTreeMap::new();
-        vars.insert("PK_TLS_CERT_PATH".into(), "/tmp/cert.pem".into());
+        vars.insert("ORIEL_TLS_CERT_PATH".into(), "/tmp/cert.pem".into());
         assert_eq!(
             Config::from_map(&vars),
             Err(ConfigError::IncompleteTlsConfig)
         );
 
         vars.clear();
-        vars.insert("PK_ACCESS_TOKEN_TTL_SECS".into(), "901".into());
+        vars.insert("ORIEL_ACCESS_TOKEN_TTL_SECS".into(), "901".into());
         assert_eq!(
             Config::from_map(&vars),
             Err(ConfigError::InvalidAccessTokenTtl { secs: 901 })
@@ -474,9 +509,9 @@ mod tests {
         assert_eq!(cfg.backup_interval, Some(Duration::from_secs(86_400)));
         assert_eq!(cfg.backup_keep, 14);
 
-        vars.insert("PK_BACKUP_INTERVAL_HOURS".into(), "0".into());
+        vars.insert("ORIEL_BACKUP_INTERVAL_HOURS".into(), "0".into());
         assert_eq!(Config::from_map(&vars)?.backup_interval, None);
-        vars.insert("PK_BACKUP_KEEP".into(), "0".into());
+        vars.insert("ORIEL_BACKUP_KEEP".into(), "0".into());
         assert!(Config::from_map(&vars).is_err());
         Ok(())
     }
@@ -485,7 +520,7 @@ mod tests {
     fn debug_redacts_postgres_password() -> Result<(), ConfigError> {
         let mut vars = BTreeMap::new();
         vars.insert(
-            "PK_DATABASE_URL".into(),
+            "ORIEL_DATABASE_URL".into(),
             "postgres://pkuser:super-secret-pw@db.internal:5432/pk".into(),
         );
         let cfg = Config::from_map(&vars)?;

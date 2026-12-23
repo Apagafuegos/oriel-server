@@ -61,7 +61,7 @@ const SENSITIVE_QUERY_KEYS: &[&str] = &["ticket", "token", "access_token", "refr
 
 #[derive(Debug, Error)]
 pub enum TelemetryError {
-    #[error("invalid PK_LOG_LEVEL filter: {0}")]
+    #[error("invalid ORIEL_LOG_LEVEL filter: {0}")]
     InvalidFilter(String),
 
     #[error("failed to install global tracing subscriber: {0}")]

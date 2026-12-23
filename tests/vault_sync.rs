@@ -12,7 +12,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
-use pk_server::{
+use oriel_server::{
     auth::{AuthError, AuthVerifier, AuthenticatedPrincipal, TokenVerifier},
     db::{SqliteRepo, UserRecord, VaultRepository, connect_sqlite},
     vault::{VaultRouterState, WsTicketResponse, vault_router},

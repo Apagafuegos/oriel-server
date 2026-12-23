@@ -1,8 +1,8 @@
 //! Integration tests for Organizations, hybrid-signed X-Wing Collection sharing,
 //! RBAC enforcement, and the Emergency Access wait-period state machine (Task 4.1).
 
-use pk_crypto::{ED25519_PUBLIC_KEY_LEN, HYBRID_SIG_SUITE_V1, HybridSigningKey, XWingSecretKey};
-use pk_server::{
+use oriel_crypto::{ED25519_PUBLIC_KEY_LEN, HYBRID_SIG_SUITE_V1, HybridSigningKey, XWingSecretKey};
+use oriel_server::{
     db::{SqliteRepo, UserRecord, VaultRepository, connect_sqlite},
     orgs::{
         COLLECTION_MEMBER_SIG_CONTEXT, CollectionMemberGrant, CollectionRole,

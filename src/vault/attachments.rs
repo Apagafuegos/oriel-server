@@ -24,7 +24,8 @@ use crate::{
 };
 
 /// Optional hex-encoded SHA-256 header clients supply to verify streamed ciphertext integrity.
-pub const HEADER_ATTACHMENT_SHA256: HeaderName = HeaderName::from_static("x-pk-attachment-sha256");
+pub const HEADER_ATTACHMENT_SHA256: HeaderName =
+    HeaderName::from_static("x-oriel-attachment-sha256");
 
 /// Persisted metadata for an encrypted attachment in `attachments`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,15 +125,15 @@ fn parse_expected_sha256(headers: &HeaderMap) -> Result<Option<[u8; 32]>, ApiErr
     };
     let text = raw
         .to_str()
-        .map_err(|_| ApiError::BadRequest("invalid X-PK-Attachment-SHA256 header".to_owned()))?
+        .map_err(|_| ApiError::BadRequest("invalid X-Oriel-Attachment-SHA256 header".to_owned()))?
         .trim();
     if text.len() != 64 {
         return Err(ApiError::BadRequest(
-            "X-PK-Attachment-SHA256 must be 64 hex characters".to_owned(),
+            "X-Oriel-Attachment-SHA256 must be 64 hex characters".to_owned(),
         ));
     }
     let decoded = hex::decode(text)
-        .map_err(|_| ApiError::BadRequest("invalid hex in X-PK-Attachment-SHA256".to_owned()))?;
+        .map_err(|_| ApiError::BadRequest("invalid hex in X-Oriel-Attachment-SHA256".to_owned()))?;
     let arr: [u8; 32] = decoded
         .try_into()
         .map_err(|_| ApiError::BadRequest("invalid SHA-256 length".to_owned()))?;

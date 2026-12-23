@@ -1,0 +1,33 @@
+[Unit]
+Description=Oriel self-hosted server (oriel-server)
+Documentation=https://github.com/oriel/oriel-server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=oriel-server
+ConfigurationDirectory=oriel-server
+EnvironmentFile=-/etc/oriel-server/env
+Environment=ORIEL_DATA_DIR=/var/lib/oriel-server
+Environment=ORIEL_DATABASE_URL=sqlite:///var/lib/oriel-server/pk.db?mode=rwc
+Environment=ORIEL_LISTEN_ADDR=127.0.0.1:8443
+ExecStart=/usr/local/bin/oriel-server
+Restart=on-failure
+RestartSec=2s
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+ReadWritePaths=/var/lib/oriel-server
+
+[Install]
+WantedBy=multi-user.target

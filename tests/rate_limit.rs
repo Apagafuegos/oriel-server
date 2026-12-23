@@ -5,7 +5,7 @@ use std::{
 
 use http::{HeaderMap, HeaderValue};
 use ipnet::IpNet;
-use pk_server::rate_limit::{
+use oriel_server::rate_limit::{
     AuthRateLimiter, RateLimitPolicy, SlidingWindowLimiter, extract_client_ip,
 };
 

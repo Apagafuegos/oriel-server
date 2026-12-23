@@ -10,7 +10,7 @@ use axum::{
 };
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use pk_server::{
+use oriel_server::{
     app::{AppState, build_router},
     auth::{AuthVerifier, tokens::Ed25519TokenAuthority},
     blob::FsBlobStore,
@@ -79,10 +79,13 @@ async fn setup_app(
         .await?;
 
     let mut vars = BTreeMap::new();
-    vars.insert("PK_DATA_DIR".to_owned(), dir.path().display().to_string());
-    vars.insert("PK_MAX_BODY_BYTES".to_owned(), "1048576".to_owned()); // 1 MiB JSON cap
     vars.insert(
-        "PK_MAX_ATTACHMENT_BYTES".to_owned(),
+        "ORIEL_DATA_DIR".to_owned(),
+        dir.path().display().to_string(),
+    );
+    vars.insert("ORIEL_MAX_BODY_BYTES".to_owned(), "1048576".to_owned()); // 1 MiB JSON cap
+    vars.insert(
+        "ORIEL_MAX_ATTACHMENT_BYTES".to_owned(),
         max_attachment_bytes.to_string(),
     );
     let cfg = Config::from_map(&vars)?;
