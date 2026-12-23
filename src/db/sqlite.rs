@@ -18,6 +18,18 @@ pub struct SqliteRepo {
     pool: SqlitePool,
 }
 
+/// Starts a transaction that takes the write lock at once.
+///
+/// A normal transaction takes it with its first write. If it has read before
+/// and another connection has written since, `SQLite` fails with "database is
+/// locked" and does not wait for the busy timeout. Use this for every
+/// transaction that reads and then writes.
+pub(crate) async fn begin_write(
+    pool: &SqlitePool,
+) -> Result<Transaction<'static, Sqlite>, sqlx::Error> {
+    pool.begin_with("BEGIN IMMEDIATE").await
+}
+
 impl SqliteRepo {
     /// Wraps an existing connection pool.
     pub const fn new(pool: SqlitePool) -> Self {
@@ -262,7 +274,7 @@ impl VaultRepository for SqliteRepo {
     }
 
     async fn upsert_vault_item(&self, item: &UpsertVaultItem) -> Result<VaultItemRecord, DbError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin_write(&self.pool).await?;
 
         let existing: Option<(i64, Vec<u8>, i64)> = sqlx::query_as(
             "SELECT revision_id, envelope, created_at FROM vault_items WHERE id = ? AND owner_id = ?",
@@ -379,7 +391,7 @@ impl VaultRepository for SqliteRepo {
         expected_revision: Option<i64>,
         now_ms: i64,
     ) -> Result<i64, DbError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin_write(&self.pool).await?;
 
         let existing: Option<(i64, Vec<u8>)> = sqlx::query_as(
             "SELECT revision_id, envelope FROM vault_items WHERE id = ? AND owner_id = ?",
@@ -418,7 +430,7 @@ impl VaultRepository for SqliteRepo {
     }
 
     async fn upsert_folder(&self, folder: &UpsertFolder) -> Result<FolderRecord, DbError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin_write(&self.pool).await?;
 
         let existing: Option<(i64, Vec<u8>)> = sqlx::query_as(
             "SELECT revision_id, envelope FROM folders WHERE id = ? AND owner_id = ?",

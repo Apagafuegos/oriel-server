@@ -173,6 +173,29 @@ async fn send_auto_deletes_after_max_access_count_and_returns_404_on_next_reques
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_accesses_are_all_counted() -> TestResult {
+    const READERS: usize = 40;
+
+    let fx = fixture().await?;
+    let token = "tok-popular";
+    let mut send = create_send(fx.owner_id, token, far_future_ms());
+    send.max_access_count = Some(i32::try_from(READERS)?);
+    fx.repo.create_send(&send).await?;
+
+    let mut readers = tokio::task::JoinSet::new();
+    for _ in 0..READERS {
+        let (app, request) = (fx.app.clone(), access_request(token, None)?);
+        readers.spawn(async move { app.oneshot(request).await.map(|it| it.status()) });
+    }
+    while let Some(status) = readers.join_next().await {
+        assert_eq!(status??, StatusCode::OK);
+    }
+    // The last access has used the Send up.
+    assert_eq!(send_count(&fx.pool).await?, 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn send_enforces_constant_time_verifier_without_consuming_access_count() -> TestResult {
     let fx = fixture().await?;
