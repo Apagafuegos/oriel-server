@@ -11,7 +11,7 @@ use super::{
     MIN_EMERGENCY_WAIT_HOURS, MS_PER_HOUR, OrgError, OrgRepository, OrganizationRecord,
     verify_collection_member_grant,
 };
-use crate::db::DbError;
+use crate::db::{DbError, sqlite::begin_write};
 
 #[derive(Clone)]
 pub struct SqliteOrgRepo {
@@ -312,7 +312,7 @@ impl OrgRepository for SqliteOrgRepo {
             ));
         }
 
-        let mut tx = self.pool.begin().await.map_err(DbError::from)?;
+        let mut tx = begin_write(&self.pool).await.map_err(DbError::from)?;
         let row = sqlx::query(
             "SELECT grantor_id, grantee_id, wait_hours, status, created_at \
              FROM emergency_access WHERE id = ?",
@@ -373,7 +373,7 @@ impl OrgRepository for SqliteOrgRepo {
         grantee_id: Uuid,
         now_ms: i64,
     ) -> Result<EmergencyAccessRecord, OrgError> {
-        let mut tx = self.pool.begin().await.map_err(DbError::from)?;
+        let mut tx = begin_write(&self.pool).await.map_err(DbError::from)?;
         let row = sqlx::query(
             "SELECT grantor_id, grantee_id, wait_hours, status, recovery_envelope, created_at \
              FROM emergency_access WHERE id = ?",
@@ -436,7 +436,7 @@ impl OrgRepository for SqliteOrgRepo {
         approve: bool,
         now_ms: i64,
     ) -> Result<EmergencyAccessRecord, OrgError> {
-        let mut tx = self.pool.begin().await.map_err(DbError::from)?;
+        let mut tx = begin_write(&self.pool).await.map_err(DbError::from)?;
         let row = sqlx::query(
             "SELECT grantor_id, grantee_id, wait_hours, status, requested_at, recovery_envelope, created_at \
              FROM emergency_access WHERE id = ?",
@@ -515,7 +515,7 @@ impl OrgRepository for SqliteOrgRepo {
         grantee_id: Uuid,
         now_ms: i64,
     ) -> Result<Vec<u8>, OrgError> {
-        let mut tx = self.pool.begin().await.map_err(DbError::from)?;
+        let mut tx = begin_write(&self.pool).await.map_err(DbError::from)?;
         let row = sqlx::query(
             "SELECT grantee_id, wait_hours, status, requested_at, recovery_envelope \
              FROM emergency_access WHERE id = ?",

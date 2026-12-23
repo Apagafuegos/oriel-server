@@ -9,7 +9,7 @@ use super::{
     NewAgentRevocation, RegisterAgentPrincipal, ValidatedAuditInput, compute_audit_entry_hash,
     validate_agent_hybrid_key, validate_audit_input, verify_revocation_signature,
 };
-use crate::db::{AuditEventRecord, DbError};
+use crate::db::{AuditEventRecord, DbError, sqlite::begin_write};
 
 #[derive(Clone)]
 pub struct SqliteAgentRepo {
@@ -211,7 +211,7 @@ impl AgentRepository for SqliteAgentRepo {
     ) -> Result<AuditEventRecord, AgentError> {
         validate_audit_input(input)?;
 
-        let mut tx = self.pool.begin().await.map_err(DbError::from)?;
+        let mut tx = begin_write(&self.pool).await.map_err(DbError::from)?;
         let prev_hash: Vec<u8> = sqlx::query_scalar(
             "SELECT entry_hash FROM audit_events WHERE owner_id = ? ORDER BY seq DESC LIMIT 1",
         )

@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::{
     agents::{GENESIS_AUDIT_HASH, ValidatedAuditInput, compute_audit_entry_hash},
-    db::DbError,
+    db::{DbError, sqlite::begin_write},
 };
 
 /// Device row persisted in `devices`.
@@ -129,7 +129,7 @@ fn parse_uuid(raw: &str) -> Result<Uuid, DbError> {
 #[async_trait::async_trait]
 impl AuthSessionRepository for SqliteAuthSessionRepo {
     async fn ensure_device(&self, device: &DeviceRecord) -> Result<(), DbError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin_write(&self.pool).await?;
         let id_str = device.id.to_string();
         let user_str = device.user_id.to_string();
 
@@ -208,7 +208,7 @@ impl AuthSessionRepository for SqliteAuthSessionRepo {
         next_expires_at: i64,
         now_ms: i64,
     ) -> Result<RotateRefreshOutcome, DbError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin_write(&self.pool).await?;
 
         let row: Option<SqliteRefreshRow> = sqlx::query_as(
             "SELECT id, user_id, device_id, family_id, generation, expires_at, used_at, revoked_at \
@@ -354,7 +354,7 @@ impl AuthSessionRepository for SqliteAuthSessionRepo {
         decision: &str,
         now_ms: i64,
     ) -> Result<(), DbError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin_write(&self.pool).await?;
         let owner_str = owner_id.to_string();
 
         let prev_row: Option<(Vec<u8>,)> = sqlx::query_as(

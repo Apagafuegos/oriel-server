@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::{
     auth::{AuthVerifier, AuthenticatedPrincipal},
     blob::{BlobError, BlobStore, ByteStream},
-    db::DbError,
+    db::{DbError, sqlite::begin_write},
     error::ApiError,
 };
 
@@ -417,7 +417,7 @@ impl AttachmentRepository for SqliteAttachmentRepo {
         item_id: Uuid,
         attachment_id: Uuid,
     ) -> Result<Option<AttachmentRecord>, DbError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin_write(&self.pool).await?;
         let row: Option<SqliteAttachmentRow> = sqlx::query_as(
             "SELECT id, item_id, owner_id, blob_key, size_bytes, sha256, created_at \
              FROM attachments WHERE id = ? AND item_id = ? AND owner_id = ?",
