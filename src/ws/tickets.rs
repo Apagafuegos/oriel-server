@@ -88,6 +88,13 @@ impl WsTicketStore {
         Ok(ticket)
     }
 
+    /// Voids the tickets a device has not used yet.
+    pub fn revoke_device(&self, user_id: Uuid, device_id: Uuid) {
+        let principal = WsTicketPrincipal { user_id, device_id };
+        self.lock()
+            .retain(|_, stored| stored.principal != principal);
+    }
+
     /// Redeems a ticket. Returns the bound principal on the first (and only)
     /// successful call; replays and expired tickets yield `None`.
     pub fn consume(&self, ticket: &str) -> Option<WsTicketPrincipal> {

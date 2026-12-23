@@ -199,13 +199,19 @@ impl AuthRateLimiter {
         self.ip_limiter.check_at(&ip_key, now)?;
 
         if let Some(account) = account_identifier {
-            let normalized = account.trim().to_ascii_lowercase();
-            let digest = hex::encode(Sha256::digest(normalized.as_bytes()));
-            let acct_key = format!("acct:{digest}");
-            self.account_limiter.check_at(&acct_key, now)?;
+            self.check_account_at(account, now)?;
         }
 
         Ok(())
+    }
+
+    /// Checks the bucket of an account alone, whatever address it comes from.
+    pub fn check_account_at(&self, account: &str, now: Instant) -> Result<(), RateLimitExceeded> {
+        let normalized = account.trim().to_ascii_lowercase();
+        let digest = hex::encode(Sha256::digest(normalized.as_bytes()));
+        self.account_limiter
+            .check_at(&format!("acct:{digest}"), now)
+            .map(|_| ())
     }
 }
 

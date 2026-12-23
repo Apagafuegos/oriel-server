@@ -12,6 +12,8 @@ pub const DEFAULT_USER_QUOTA_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 pub const DEFAULT_ACCESS_TOKEN_TTL_SECS: u64 = 900; // 15 min max per spec
 pub const MAX_ACCESS_TOKEN_TTL_SECS: u64 = 900;
 pub const DEFAULT_REFRESH_TOKEN_TTL_SECS: u64 = 30 * 24 * 60 * 60; // 30 days
+pub const DEFAULT_BACKUP_INTERVAL_HOURS: u64 = 24;
+pub const DEFAULT_BACKUP_KEEP: usize = 7;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigError {
@@ -85,6 +87,12 @@ pub struct Config {
     pub hibp_proxy_enabled: bool,
     pub access_token_ttl: Duration,
     pub refresh_token_ttl: Duration,
+    /// Whether new accounts can be created.
+    pub registration_enabled: bool,
+    pub backup_dir: PathBuf,
+    /// `None` turns automatic backups off.
+    pub backup_interval: Option<Duration>,
+    pub backup_keep: usize,
     pub log_level: String,
     pub log_format: LogFormat,
 }
@@ -107,6 +115,10 @@ impl fmt::Debug for Config {
             .field("hibp_proxy_enabled", &self.hibp_proxy_enabled)
             .field("access_token_ttl", &self.access_token_ttl)
             .field("refresh_token_ttl", &self.refresh_token_ttl)
+            .field("registration_enabled", &self.registration_enabled)
+            .field("backup_dir", &self.backup_dir)
+            .field("backup_interval", &self.backup_interval)
+            .field("backup_keep", &self.backup_keep)
             .field("log_level", &self.log_level)
             .field("log_format", &self.log_format)
             .finish()
@@ -214,6 +226,27 @@ impl Config {
             });
         }
 
+        let registration_enabled = parse_bool(vars, "PK_REGISTRATION_ENABLED", true)?;
+
+        let backup_dir = get_non_empty(vars, "PK_BACKUP_DIR")
+            .map_or_else(|| data_dir.join("backups"), PathBuf::from);
+        let backup_interval = match parse_u64(
+            vars,
+            "PK_BACKUP_INTERVAL_HOURS",
+            DEFAULT_BACKUP_INTERVAL_HOURS,
+        )? {
+            0 => None,
+            hours => Some(Duration::from_secs(hours.saturating_mul(60 * 60))),
+        };
+        let backup_keep = parse_usize(vars, "PK_BACKUP_KEEP", DEFAULT_BACKUP_KEEP)?;
+        if backup_keep == 0 {
+            return Err(ConfigError::InvalidValue {
+                key: "PK_BACKUP_KEEP",
+                reason: "must be at least 1; PK_BACKUP_INTERVAL_HOURS=0 turns backups off"
+                    .to_owned(),
+            });
+        }
+
         let log_level = get_or_default(vars, "PK_LOG_LEVEL", "info");
         let log_format = match get_or_default(vars, "PK_LOG_FORMAT", "json")
             .to_ascii_lowercase()
@@ -245,6 +278,10 @@ impl Config {
             hibp_proxy_enabled,
             access_token_ttl: Duration::from_secs(access_token_ttl_secs),
             refresh_token_ttl: Duration::from_secs(refresh_token_ttl_secs),
+            registration_enabled,
+            backup_dir,
+            backup_interval,
+            backup_keep,
             log_level,
             log_format,
         })
@@ -427,6 +464,21 @@ mod tests {
             Config::from_map(&vars),
             Err(ConfigError::InvalidAccessTokenTtl { secs: 901 })
         );
+    }
+
+    #[test]
+    fn backups_are_on_unless_turned_off() -> Result<(), ConfigError> {
+        let mut vars = BTreeMap::new();
+        let cfg = Config::from_map(&vars)?;
+        assert_eq!(cfg.backup_dir, PathBuf::from("/data/backups"));
+        assert_eq!(cfg.backup_interval, Some(Duration::from_secs(86_400)));
+        assert_eq!(cfg.backup_keep, 7);
+
+        vars.insert("PK_BACKUP_INTERVAL_HOURS".into(), "0".into());
+        assert_eq!(Config::from_map(&vars)?.backup_interval, None);
+        vars.insert("PK_BACKUP_KEEP".into(), "0".into());
+        assert!(Config::from_map(&vars).is_err());
+        Ok(())
     }
 
     #[test]

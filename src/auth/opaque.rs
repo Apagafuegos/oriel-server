@@ -27,22 +27,27 @@ use uuid::Uuid;
 
 use crate::{
     auth::{
+        account::PendingPasswordCheck,
         mfa::{MfaMethodsSummary, MfaService, WebAuthnAssertion},
         repo::{AuthSessionRepository, DeviceRecord, RefreshTokenRecord, RotateRefreshOutcome},
         tokens::{Ed25519TokenAuthority, generate_refresh_token, hash_refresh_token},
+        totp::{MfaKey, use_recovery_code, use_totp_code},
     },
     config::DEFAULT_USER_QUOTA_BYTES,
     db::{DbError, UserRecord, VaultRepository},
     error::ApiError,
-    rate_limit::{AuthRateLimiter, extract_client_ip},
+    rate_limit::{AuthRateLimiter, RateLimitExceeded, extract_client_ip},
     ws::SyncHub,
 };
 
 /// Lifetime of an in-flight server-side OPAQUE+ML-KEM-768 login handshake state.
 pub const DEFAULT_LOGIN_HANDSHAKE_TTL: Duration = Duration::from_secs(60);
 
-/// Upper cap on concurrent in-flight login handshakes to bound memory under DoS.
-const MAX_PENDING_LOGINS: usize = 16_384;
+/// Upper cap on concurrent in-flight handshakes to bound memory under DoS.
+const MAX_PENDING_HANDSHAKES: usize = 16_384;
+
+/// Upper cap on the account wrap and the wrapped key pair. Both are well below it.
+const MAX_SEALED_BYTES: usize = 64 * 1024;
 
 /// Default refresh token TTL if not customized (30 days).
 pub const DEFAULT_REFRESH_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -51,14 +56,57 @@ struct PendingLogin {
     state: ServerLoginStarted,
     user_id: Option<Uuid>,
     auth_epoch: i64,
-    account_wrap: Vec<u8>,
     device_id: Uuid,
     device_name: String,
     device_platform: String,
-    expires_at: Instant,
 }
 
-/// Shared state mounted on `/api/v1/auth/*` routes.
+/// Server-side states of handshakes between their two requests. Each can be
+/// taken once and lapses after [`DEFAULT_LOGIN_HANDSHAKE_TTL`].
+pub(super) struct PendingHandshakes<T>(Arc<Mutex<HashMap<Uuid, (Instant, T)>>>);
+
+impl<T> Clone for PendingHandshakes<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> PendingHandshakes<T> {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(HashMap::new())))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<Uuid, (Instant, T)>> {
+        match self.0.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    pub(super) fn insert(&self, state: T) -> Uuid {
+        let id = Uuid::new_v4();
+        let now = Instant::now();
+        let mut pending = self.lock();
+        pending.retain(|_, (expires_at, _)| *expires_at > now);
+        if pending.len() >= MAX_PENDING_HANDSHAKES
+            && let Some(oldest) = pending
+                .iter()
+                .min_by_key(|(_, (expires_at, _))| *expires_at)
+                .map(|(id, _)| *id)
+        {
+            pending.remove(&oldest);
+        }
+        pending.insert(id, (now + DEFAULT_LOGIN_HANDSHAKE_TTL, state));
+        id
+    }
+
+    pub(super) fn take(&self, id: Uuid) -> Option<T> {
+        let (expires_at, state) = self.lock().remove(&id)?;
+        (Instant::now() < expires_at).then_some(state)
+    }
+}
+
+/// Shared state mounted on `/api/v1/auth/*` and `/api/v1/account/*` routes.
 #[derive(Clone)]
 pub struct AuthRouterState {
     pub opaque_setup: Arc<OpaqueServerSetup>,
@@ -69,9 +117,12 @@ pub struct AuthRouterState {
     pub rate_limiter: AuthRateLimiter,
     pub trusted_proxies: Vec<IpNet>,
     pub mfa: Option<MfaService>,
+    pub mfa_key: Option<MfaKey>,
+    pub registration_enabled: bool,
     pub refresh_token_ttl: Duration,
     pub default_quota_bytes: i64,
-    pending_logins: Arc<Mutex<HashMap<Uuid, PendingLogin>>>,
+    pending_logins: PendingHandshakes<PendingLogin>,
+    pub(super) pending_password_checks: PendingHandshakes<PendingPasswordCheck>,
 }
 
 /// Best-effort peer IP extractor reading `ConnectInfo<SocketAddr>` from request
@@ -114,9 +165,12 @@ impl AuthRouterState {
             rate_limiter,
             trusted_proxies,
             mfa: None,
+            mfa_key: None,
+            registration_enabled: true,
             refresh_token_ttl: DEFAULT_REFRESH_TTL,
             default_quota_bytes: i64::try_from(DEFAULT_USER_QUOTA_BYTES).unwrap_or(i64::MAX),
-            pending_logins: Arc::new(Mutex::new(HashMap::new())),
+            pending_logins: PendingHandshakes::new(),
+            pending_password_checks: PendingHandshakes::new(),
         }
     }
 
@@ -125,16 +179,21 @@ impl AuthRouterState {
         self
     }
 
-    pub fn with_refresh_token_ttl(mut self, ttl: Duration) -> Self {
-        self.refresh_token_ttl = ttl;
+    /// Without this key nobody can turn on two-step sign-in, and accounts that
+    /// have it on cannot sign in.
+    pub fn with_mfa_key(mut self, key: MfaKey) -> Self {
+        self.mfa_key = Some(key);
         self
     }
 
-    fn lock_pending(&self) -> MutexGuard<'_, HashMap<Uuid, PendingLogin>> {
-        match self.pending_logins.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+    pub fn with_registration_enabled(mut self, enabled: bool) -> Self {
+        self.registration_enabled = enabled;
+        self
+    }
+
+    pub fn with_refresh_token_ttl(mut self, ttl: Duration) -> Self {
+        self.refresh_token_ttl = ttl;
+        self
     }
 
     fn check_rate_limit(
@@ -146,9 +205,49 @@ impl AuthRouterState {
         let client_ip = extract_client_ip(peer_ip, headers, &self.trusted_proxies);
         self.rate_limiter
             .check_at(client_ip, account_id, Instant::now())
-            .map_err(|exceeded| ApiError::TooManyRequests {
-                retry_after_secs: exceeded.retry_after.as_secs().max(1),
-            })
+            .map_err(too_many_requests)
+    }
+
+    pub(super) fn check_account_rate_limit(&self, account: &str) -> Result<(), ApiError> {
+        self.rate_limiter
+            .check_account_at(account, Instant::now())
+            .map_err(too_many_requests)
+    }
+
+    fn check_registration(&self) -> Result<(), ApiError> {
+        if self.registration_enabled {
+            return Ok(());
+        }
+        Err(ApiError::Refused {
+            reason: "registration_closed",
+        })
+    }
+
+    /// The second steps this account has to take, if any.
+    async fn mfa_methods(&self, user_id: Uuid) -> Result<Option<MfaMethodsSummary>, ApiError> {
+        let totp = self
+            .session_repo
+            .totp_state(user_id)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        let webauthn = self
+            .mfa
+            .as_ref()
+            .is_some_and(|mfa| mfa.has_webauthn(user_id));
+        if totp.is_none() && !webauthn {
+            return Ok(None);
+        }
+        Ok(Some(MfaMethodsSummary {
+            totp: totp.is_some(),
+            webauthn,
+            recovery_codes_remaining: totp.map_or(0, |totp| totp.recovery_codes),
+        }))
+    }
+}
+
+fn too_many_requests(exceeded: RateLimitExceeded) -> ApiError {
+    ApiError::TooManyRequests {
+        retry_after_secs: exceeded.retry_after.as_secs().max(1),
     }
 }
 
@@ -163,7 +262,7 @@ pub fn normalize_email(raw: &str) -> Result<String, ApiError> {
     Ok(trimmed)
 }
 
-fn serialize_kdf_params_json(params: KdfParams) -> Result<String, ApiError> {
+pub(super) fn serialize_kdf_params_json(params: KdfParams) -> Result<String, ApiError> {
     #[derive(Serialize)]
     struct StoredKdf {
         memory_kib: u32,
@@ -180,10 +279,58 @@ fn serialize_kdf_params_json(params: KdfParams) -> Result<String, ApiError> {
     .map_err(|_| ApiError::Internal)
 }
 
-fn decode_b64(field: &str, value: &str) -> Result<Vec<u8>, ApiError> {
+pub(super) fn decode_b64(field: &str, value: &str) -> Result<Vec<u8>, ApiError> {
     STANDARD
         .decode(value)
         .map_err(|_| ApiError::BadRequest(format!("invalid base64 for {field}")))
+}
+
+/// Something the client encrypted for itself.
+pub(super) fn decode_sealed(field: &str, value: &str) -> Result<Vec<u8>, ApiError> {
+    let sealed = decode_b64(field, value)?;
+    if sealed.is_empty() || sealed.len() > MAX_SEALED_BYTES {
+        return Err(ApiError::BadRequest(format!(
+            "{field} must be between 1 and {MAX_SEALED_BYTES} bytes"
+        )));
+    }
+    Ok(sealed)
+}
+
+/// Step one of a registration, which is also step one of a password change.
+pub(super) fn answer_registration_start(
+    setup: &OpaqueServerSetup,
+    email: &str,
+    message: &str,
+) -> Result<String, ApiError> {
+    let raw = decode_b64("message", message)?;
+    let start = HybridRegistrationStart::from_bytes(&raw)
+        .map_err(|_| ApiError::BadRequest("invalid registration start payload".to_owned()))?;
+    if start.account_id() != email {
+        return Err(ApiError::BadRequest(
+            "registration account_id does not match email".to_owned(),
+        ));
+    }
+    let response = setup
+        .register_start(&start)
+        .map_err(|_| ApiError::BadRequest("registration start rejected".to_owned()))?;
+    Ok(STANDARD.encode(response.to_bytes()))
+}
+
+/// Step two: the record to store for the password.
+pub(super) fn finish_registration(
+    email: &str,
+    message: &str,
+) -> Result<OpaqueServerRecord, ApiError> {
+    let raw = decode_b64("message", message)?;
+    let finish = HybridRegistrationFinish::from_bytes(&raw)
+        .map_err(|_| ApiError::BadRequest("invalid registration finish payload".to_owned()))?;
+    if finish.account_id() != email {
+        return Err(ApiError::BadRequest(
+            "registration account_id does not match email".to_owned(),
+        ));
+    }
+    OpaqueServerRecord::finish_registration(&finish)
+        .map_err(|_| ApiError::BadRequest("invalid OPAQUE registration upload".to_owned()))
 }
 
 // ---------------------------------------------------------------------------
@@ -227,6 +374,8 @@ pub struct RegisterFinishRequest {
     pub public_ed25519: String,
     /// Standard base64 of 1,952-byte ML-DSA-65 verifying key.
     pub public_mldsa65: String,
+    /// Standard base64 of the private keys, encrypted with the vault key.
+    pub wrapped_keypair: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -380,25 +529,9 @@ async fn register_start_handler(
 ) -> Result<Json<RegisterStartResponse>, ApiError> {
     let email = normalize_email(&req.email)?;
     state.check_rate_limit(peer_ip, &headers, Some(&email))?;
-
-    let raw = decode_b64("message", &req.message)?;
-    let start = HybridRegistrationStart::from_bytes(&raw)
-        .map_err(|_| ApiError::BadRequest("invalid registration start payload".to_owned()))?;
-
-    if start.account_id() != email {
-        return Err(ApiError::BadRequest(
-            "registration account_id does not match email".to_owned(),
-        ));
-    }
-
-    let response = state
-        .opaque_setup
-        .register_start(&start)
-        .map_err(|_| ApiError::BadRequest("registration start rejected".to_owned()))?;
-
-    Ok(Json(RegisterStartResponse {
-        message: STANDARD.encode(response.to_bytes()),
-    }))
+    state.check_registration()?;
+    let message = answer_registration_start(&state.opaque_setup, &email, &req.message)?;
+    Ok(Json(RegisterStartResponse { message }))
 }
 
 async fn register_finish_handler(
@@ -409,23 +542,11 @@ async fn register_finish_handler(
 ) -> Result<(StatusCode, Json<RegisterFinishResponse>), ApiError> {
     let email = normalize_email(&req.email)?;
     state.check_rate_limit(peer_ip, &headers, Some(&email))?;
+    state.check_registration()?;
 
-    let finish_raw = decode_b64("message", &req.message)?;
-    let finish = HybridRegistrationFinish::from_bytes(&finish_raw)
-        .map_err(|_| ApiError::BadRequest("invalid registration finish payload".to_owned()))?;
-
-    if finish.account_id() != email {
-        return Err(ApiError::BadRequest(
-            "registration account_id does not match email".to_owned(),
-        ));
-    }
-
-    let account_wrap = decode_b64("account_wrap", &req.account_wrap)?;
-    if account_wrap.is_empty() {
-        return Err(ApiError::BadRequest(
-            "account_wrap must not be empty".to_owned(),
-        ));
-    }
+    let server_record = finish_registration(&email, &req.message)?;
+    let account_wrap = decode_sealed("account_wrap", &req.account_wrap)?;
+    let wrapped_keypair = decode_sealed("wrapped_keypair", &req.wrapped_keypair)?;
 
     let public_xwing = decode_b64("public_xwing", &req.public_xwing)?;
     if public_xwing.len() != XWING_PUBLIC_KEY_LEN {
@@ -448,8 +569,6 @@ async fn register_finish_handler(
         )));
     }
 
-    let server_record = OpaqueServerRecord::finish_registration(&finish)
-        .map_err(|_| ApiError::BadRequest("invalid OPAQUE registration upload".to_owned()))?;
     let kdf_params_json = serialize_kdf_params_json(server_record.kdf_params())?;
     let opaque_record_bytes = server_record.to_bytes();
 
@@ -464,6 +583,7 @@ async fn register_finish_handler(
         public_xwing,
         public_ed25519,
         public_mldsa65,
+        wrapped_keypair: Some(wrapped_keypair),
         auth_epoch: 1,
         mfa_totp_encrypted: None,
         quota_bytes: state.default_quota_bytes,
@@ -523,18 +643,13 @@ async fn login_start_handler(
         .await
         .map_err(|_| ApiError::Internal)?;
 
-    let (record_opt, user_id, auth_epoch, account_wrap) = match user_opt {
+    let (record_opt, user_id, auth_epoch) = match user_opt {
         Some(user) => {
             let record = OpaqueServerRecord::from_bytes(&user.opaque_record)
                 .map_err(|_| ApiError::Internal)?;
-            (
-                Some(record),
-                Some(user.id),
-                user.auth_epoch,
-                user.account_wrap,
-            )
+            (Some(record), Some(user.id), user.auth_epoch)
         }
-        None => (None, None, 0, Vec::new()),
+        None => (None, None, 0),
     };
 
     // Execute identical OPAQUE + ML-KEM-768 start for both real and unknown accounts.
@@ -543,33 +658,14 @@ async fn login_start_handler(
         .login_start(record_opt.as_ref(), &login_start)
         .map_err(|_| ApiError::Unauthorized)?;
 
-    let login_id = Uuid::new_v4();
-    let now = Instant::now();
-    {
-        let mut pending = state.lock_pending();
-        pending.retain(|_, entry| entry.expires_at > now);
-        if pending.len() >= MAX_PENDING_LOGINS
-            && let Some(oldest) = pending
-                .iter()
-                .min_by_key(|(_, entry)| entry.expires_at)
-                .map(|(k, _)| *k)
-        {
-            pending.remove(&oldest);
-        }
-        pending.insert(
-            login_id,
-            PendingLogin {
-                state: server_state,
-                user_id,
-                auth_epoch,
-                account_wrap,
-                device_id: req.device_id,
-                device_name,
-                device_platform,
-                expires_at: now + DEFAULT_LOGIN_HANDSHAKE_TTL,
-            },
-        );
-    }
+    let login_id = state.pending_logins.insert(PendingLogin {
+        state: server_state,
+        user_id,
+        auth_epoch,
+        device_id: req.device_id,
+        device_name,
+        device_platform,
+    });
 
     Ok(Json(LoginStartResponse {
         login_id,
@@ -589,17 +685,10 @@ async fn login_finish_handler(
     let login_finish = HybridLoginFinish::from_bytes(&finish_raw)
         .map_err(|_| ApiError::BadRequest("invalid login finish payload".to_owned()))?;
 
-    // Single-use atomic removal of the pending handshake state.
-    let pending = {
-        let mut guard = state.lock_pending();
-        guard.remove(&req.login_id)
-    };
-    let Some(pending) = pending else {
-        return Err(ApiError::Unauthorized);
-    };
-    if Instant::now() >= pending.expires_at {
-        return Err(ApiError::Unauthorized);
-    }
+    let pending = state
+        .pending_logins
+        .take(req.login_id)
+        .ok_or(ApiError::Unauthorized)?;
 
     // Verify client_confirm in constant time. Unknown accounts ALWAYS fail here identically
     // to wrong passwords.
@@ -612,14 +701,21 @@ async fn login_finish_handler(
         return Err(ApiError::Unauthorized);
     };
 
+    // The password may have changed since the login began.
+    let user = state
+        .vault_repo
+        .get_user_by_id(user_id)
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .filter(|user| user.auth_epoch == pending.auth_epoch)
+        .ok_or(ApiError::Unauthorized)?;
+
     let confirmed_message = STANDARD.encode(confirmed.to_bytes());
     let now_secs = chrono::Utc::now().timestamp();
 
     // If MFA is enrolled for this account, issue a domain-separated MFA challenge token
     // instead of access/refresh tokens.
-    if let Some(mfa) = &state.mfa
-        && let Some(methods) = mfa.enrolled_methods(user_id)
-    {
+    if let Some(methods) = state.mfa_methods(user_id).await? {
         let mfa_challenge_token = state
             .token_authority
             .issue_mfa_challenge(
@@ -632,7 +728,9 @@ async fn login_finish_handler(
             )
             .map_err(|_| ApiError::Internal)?;
 
-        let (webauthn_challenge_id, webauthn_challenge_b64) = if methods.webauthn {
+        let (webauthn_challenge_id, webauthn_challenge_b64) = if methods.webauthn
+            && let Some(mfa) = &state.mfa
+        {
             let (cid, challenge) = mfa
                 .issue_webauthn_challenge(user_id)
                 .map_err(|_| ApiError::Internal)?;
@@ -664,7 +762,7 @@ async fn login_finish_handler(
         user_id,
         device_id: pending.device_id,
         confirmed_message,
-        account_wrap: STANDARD.encode(&pending.account_wrap),
+        account_wrap: STANDARD.encode(&user.account_wrap),
         access_token,
         expires_in_secs: state.token_authority.access_token_ttl().as_secs(),
         refresh_token,
@@ -679,10 +777,6 @@ async fn mfa_verify_handler(
 ) -> Result<Json<MfaVerifyResponse>, ApiError> {
     state.check_rate_limit(peer_ip, &headers, None)?;
 
-    let Some(mfa) = &state.mfa else {
-        return Err(ApiError::Unauthorized);
-    };
-
     let now_secs = chrono::Utc::now().timestamp();
     let claims = state
         .token_authority
@@ -690,28 +784,7 @@ async fn mfa_verify_handler(
         .map_err(|_| ApiError::Unauthorized)?;
 
     // Enforce account-bucket rate limit on MFA attempts as well.
-    let acct_bucket = claims.sub.to_string();
-    state.check_rate_limit(peer_ip, &headers, Some(&acct_bucket))?;
-
-    let verified = if let Some(totp) = &req.totp_code {
-        let now_u64 = u64::try_from(now_secs).map_err(|_| ApiError::Internal)?;
-        mfa.verify_totp(claims.sub, totp, now_u64).is_ok()
-    } else if let Some(recovery) = &req.recovery_code {
-        mfa.verify_recovery_code(claims.sub, recovery).is_ok()
-    } else if let (Some(challenge_id), Some(assertion)) =
-        (req.webauthn_challenge_id, &req.webauthn_assertion)
-    {
-        mfa.verify_webauthn(claims.sub, challenge_id, assertion)
-            .is_ok()
-    } else {
-        return Err(ApiError::BadRequest(
-            "provide totp_code, recovery_code, or webauthn_assertion".to_owned(),
-        ));
-    };
-
-    if !verified {
-        return Err(ApiError::Unauthorized);
-    }
+    state.check_account_rate_limit(&claims.sub.to_string())?;
 
     let user = state
         .vault_repo
@@ -722,6 +795,28 @@ async fn mfa_verify_handler(
 
     // The password step is void once the account's credentials have changed.
     if user.auth_epoch != claims.ep {
+        return Err(ApiError::Unauthorized);
+    }
+
+    let sessions = state.session_repo.as_ref();
+    let verified = if let Some(code) = &req.totp_code {
+        use_totp_code(sessions, state.mfa_key.as_ref(), claims.sub, code, now_secs).await?
+    } else if let Some(code) = &req.recovery_code {
+        use_recovery_code(sessions, claims.sub, code).await?
+    } else if let (Some(challenge_id), Some(assertion)) =
+        (req.webauthn_challenge_id, &req.webauthn_assertion)
+    {
+        state.mfa.as_ref().is_some_and(|mfa| {
+            mfa.verify_webauthn(claims.sub, challenge_id, assertion)
+                .is_ok()
+        })
+    } else {
+        return Err(ApiError::BadRequest(
+            "provide totp_code, recovery_code, or webauthn_assertion".to_owned(),
+        ));
+    };
+
+    if !verified {
         return Err(ApiError::Unauthorized);
     }
 
@@ -821,6 +916,7 @@ async fn refresh_token_handler(
             );
             Err(ApiError::Unauthorized)
         }
+        RotateRefreshOutcome::DeviceRevoked => Err(ApiError::DeviceRevoked),
         RotateRefreshOutcome::InvalidOrExpired => Err(ApiError::Unauthorized),
     }
 }
@@ -846,41 +942,47 @@ async fn issue_session_tokens(
         revoked_at: None,
         created_at: now_ms,
     };
-    state
+    let (refresh_raw, refresh_record) =
+        new_refresh_token(user_id, device_id, now_ms, state.refresh_token_ttl)?;
+    let opened = state
         .session_repo
-        .ensure_device(&device)
+        .open_session(&device, &refresh_record, auth_epoch)
         .await
         .map_err(|err| match err {
             DbError::Duplicate => ApiError::Forbidden,
             _ => ApiError::Internal,
         })?;
+    if !opened {
+        return Err(ApiError::Unauthorized);
+    }
 
     let access_token = state
         .token_authority
         .issue_access_token(user_id, device_id, auth_epoch, now_secs)
         .map_err(|_| ApiError::Internal)?;
+    Ok((access_token, refresh_raw))
+}
 
-    let (refresh_raw, refresh_hash) = generate_refresh_token().map_err(|_| ApiError::Internal)?;
-    let refresh_ttl_ms =
-        i64::try_from(state.refresh_token_ttl.as_millis()).map_err(|_| ApiError::Internal)?;
-
-    let refresh_record = RefreshTokenRecord {
+/// The first refresh token of a new session, and how it is stored.
+pub(super) fn new_refresh_token(
+    user_id: Uuid,
+    device_id: Uuid,
+    now_ms: i64,
+    ttl: Duration,
+) -> Result<(String, RefreshTokenRecord), ApiError> {
+    let (raw, token_hash) = generate_refresh_token().map_err(|_| ApiError::Internal)?;
+    let ttl_ms = i64::try_from(ttl.as_millis()).map_err(|_| ApiError::Internal)?;
+    let record = RefreshTokenRecord {
         id: Uuid::new_v4(),
         user_id,
         device_id,
         family_id: Uuid::new_v4(),
         generation: 1,
-        token_hash: refresh_hash,
-        expires_at: now_ms.saturating_add(refresh_ttl_ms),
+        token_hash,
+        expires_at: now_ms.saturating_add(ttl_ms),
         used_at: None,
         revoked_at: None,
         created_at: now_ms,
     };
-    state
-        .session_repo
-        .issue_refresh_token(&refresh_record)
-        .await
-        .map_err(|_| ApiError::Internal)?;
-
-    Ok((access_token, refresh_raw))
+    Ok((raw, record))
 }

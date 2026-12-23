@@ -8,6 +8,45 @@ Self-hosted zero-knowledge backend server for Password Keeper (`pk`).
 - **Dual Database Backend:** Embedded SQLite (WAL mode, zero external dependencies) by default, with PostgreSQL 16+ via `PK_DATABASE_URL`.
 - **Privacy & Security First:** Structured JSON log scrubbing, SSRF-hardened Favicon proxy, HIBP k-anonymity breach proxy, and Day-1 agent principal/revocation/audit scaffolding.
 
+## Accounts
+
+People create their account in the app. Set `PK_REGISTRATION_ENABLED=false` once everybody has one: then the server takes no new accounts.
+
+A password change signs out every other device at once. So does signing out a device from the list in the app.
+
+## Backups
+
+The server makes a backup when it first starts and then every 24 hours, and keeps the last 7. They are in `backups` inside the data folder. `PK_BACKUP_DIR`, `PK_BACKUP_INTERVAL_HOURS` and `PK_BACKUP_KEEP` change that.
+
+**Copy them to another machine.** A backup on the same disk does not help when the disk fails:
+
+```bash
+docker compose cp pk-server:/data/backups ./pk-backups
+```
+
+A backup holds the database, the attachments and the server's keys. The vaults in it are encrypted, but whoever has it can try to guess master passwords, so keep it private. TLS certificates and the settings are not in it.
+
+To make one now:
+
+```bash
+docker compose exec pk-server pk-server backup
+```
+
+To restore one, stop the server first:
+
+```bash
+docker compose stop pk-server
+docker compose run --rm pk-server restore /data/backups/pk-backup-20260101T030000000Z
+docker compose start pk-server
+```
+
+The data from before moves to `before-restore-…` in the data folder. Delete it when you no longer need it. After a restore:
+
+- Passwords and two-step sign-in are those of the backup, and some devices have to sign in again.
+- A device may still show items saved after the backup. Sign out on that device and in again to see exactly what the server has.
+
+With PostgreSQL, a backup holds the keys and the attachments only. Back up the database itself with `pg_dump`, right before the server's backup, and restore both.
+
 ## Development
 
 ```bash
