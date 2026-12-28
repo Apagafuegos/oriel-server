@@ -1,0 +1,654 @@
+//! Blind ciphertext relay and pairing rendezvous for `oriel-agent` <-> `oriel-holder`
+//! (including Desktop, Android Phone Direct WebSocket fallback, and headless holders).
+//!
+//! Security properties:
+//! - Sees ONLY opaque binary ciphertext frames, sizes, and timestamps.
+//! - Separate 128 KiB frame cap (`RELAY_MAX_FRAME_BYTES`), independent of the 4 KiB sync WS.
+//! - Pairing rendezvous is strictly keyed by `(user_id, code)`: two different accounts
+//!   using the exact same code can NEVER meet.
+//! - Enforces per-account connection and pending-pairing caps, 2-minute pairing TTL,
+//!   and immediate revocation tear-down via `revoke_device`.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json, Router,
+    extract::{
+        FromRef, Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    response::Response,
+    routing::{get, post},
+};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+use crate::{
+    auth::{AuthVerifier, AuthenticatedPrincipal},
+    error::ApiError,
+    ws::{DEFAULT_TICKET_TTL, WsTicketStore},
+};
+
+/// Maximum relay WebSocket message/frame size (128 KiB, matching `oriel-agent-proto`).
+pub const RELAY_MAX_FRAME_BYTES: usize = 128 * 1024;
+
+/// Maximum lifetime of an unmatched pairing rendezvous slot (2 minutes).
+pub const PAIRING_TTL: Duration = Duration::from_secs(120);
+
+/// Maximum simultaneous relay connections per account (agents + holders).
+pub const MAX_CONNECTIONS_PER_ACCOUNT: usize = 16;
+
+/// Maximum pending pairing rendezvous slots per account.
+pub const MAX_PAIRINGS_PER_ACCOUNT: usize = 4;
+
+/// Bounded per-peer frame channel capacity for backpressure.
+const PEER_CHANNEL_CAPACITY: usize = 32;
+
+/// Role of a relay endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayRole {
+    Holder,
+    Agent,
+}
+
+/// Failover priority for online holders of an account (lower number = higher priority).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HolderKind {
+    #[default]
+    Desktop,
+    Phone,
+    Headless,
+}
+
+impl HolderKind {
+    const fn priority(self) -> u8 {
+        match self {
+            Self::Desktop => 1,
+            Self::Phone => 2,
+            Self::Headless => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PairWsQuery {
+    pub ticket: String,
+    pub code: String,
+    pub role: RelayRole,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RelayWsQuery {
+    pub ticket: String,
+    pub role: RelayRole,
+    #[serde(default)]
+    pub kind: HolderKind,
+    #[serde(default)]
+    pub target_holder: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RelayTicketResponse {
+    pub ticket: String,
+    pub expires_in_secs: u64,
+}
+
+struct LivePeer {
+    user_id: Uuid,
+    device_id: Uuid,
+    role: RelayRole,
+    kind: HolderKind,
+    tx: mpsc::Sender<Vec<u8>>,
+    revoke: Option<oneshot::Sender<()>>,
+}
+
+struct PairingSlot {
+    created_at: Instant,
+    first_role: RelayRole,
+    first_tx: mpsc::Sender<Vec<u8>>,
+    peer_ready: Option<oneshot::Sender<mpsc::Sender<Vec<u8>>>>,
+}
+
+#[derive(Default)]
+struct RelayStateInner {
+    /// Active pairing rendezvous slots strictly scoped by `(user_id, code)`.
+    pairings: HashMap<(Uuid, String), PairingSlot>,
+    /// Live peers indexed by connection id.
+    peers: HashMap<Uuid, LivePeer>,
+    /// Active bridged sessions: peer_conn_id -> remote_tx.
+    bridges: HashMap<Uuid, mpsc::Sender<Vec<u8>>>,
+    /// Revocation triggers for waiting or active pairing sockets: `conn_id -> (user_id, device_id, tx)`.
+    pairing_revokes: HashMap<Uuid, (Uuid, Uuid, oneshot::Sender<()>)>,
+}
+
+/// Central blind relay hub managing pairing rendezvous, live holder/agent sessions,
+/// per-account caps, and instant revocation.
+#[derive(Clone, Default)]
+pub struct RelayHub {
+    tickets: WsTicketStore,
+    inner: Arc<Mutex<RelayStateInner>>,
+}
+
+impl RelayHub {
+    /// Create a new empty relay hub.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Borrow the single-use ticket store gating relay WebSocket upgrades.
+    pub fn tickets(&self) -> &WsTicketStore {
+        &self.tickets
+    }
+
+    fn lock(&self) -> MutexGuard<'_, RelayStateInner> {
+        match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Number of currently connected relay peers across all accounts.
+    pub fn active_connections(&self) -> usize {
+        self.lock().peers.len()
+    }
+
+    /// Number of active connections for a specific account.
+    pub fn account_connections(&self, user_id: Uuid) -> usize {
+        self.lock()
+            .peers
+            .values()
+            .filter(|p| p.user_id == user_id)
+            .count()
+    }
+
+    /// Immediately disconnect every live relay connection and pending pairing for
+    /// `(user_id, device_id)` and void its unused tickets.
+    pub fn revoke_device(&self, user_id: Uuid, device_id: Uuid) -> usize {
+        self.tickets.revoke_device(user_id, device_id);
+        let mut guard = self.lock();
+
+        let peer_ids: Vec<Uuid> = guard
+            .peers
+            .iter()
+            .filter(|(_, p)| p.user_id == user_id && p.device_id == device_id)
+            .map(|(id, _)| *id)
+            .collect();
+
+        let mut revoked = 0;
+        for id in peer_ids {
+            guard.bridges.remove(&id);
+            if let Some(mut peer) = guard.peers.remove(&id) {
+                if let Some(tx) = peer.revoke.take() {
+                    let _ = tx.send(());
+                }
+                revoked += 1;
+            }
+        }
+
+        let pairing_ids: Vec<Uuid> = guard
+            .pairing_revokes
+            .iter()
+            .filter(|(_, (uid, did, _))| *uid == user_id && *did == device_id)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in pairing_ids {
+            if let Some((_, _, tx)) = guard.pairing_revokes.remove(&id) {
+                let _ = tx.send(());
+                revoked += 1;
+            }
+        }
+
+        revoked
+    }
+}
+
+/// Router state for `/api/v1/relay/*`.
+#[derive(Clone)]
+pub struct RelayRouterState {
+    pub relay_hub: RelayHub,
+    pub auth: AuthVerifier,
+}
+
+impl FromRef<RelayRouterState> for RelayHub {
+    fn from_ref(state: &RelayRouterState) -> Self {
+        state.relay_hub.clone()
+    }
+}
+
+impl FromRef<RelayRouterState> for AuthVerifier {
+    fn from_ref(state: &RelayRouterState) -> Self {
+        state.auth.clone()
+    }
+}
+
+/// Build the `/api/v1/relay/*` router.
+pub fn relay_router(state: RelayRouterState) -> Router {
+    Router::new()
+        .route("/api/v1/relay/ticket", post(issue_relay_ticket))
+        .route("/api/v1/relay/pair/ws", get(pair_ws_handler))
+        .route("/api/v1/relay/ws", get(relay_ws_handler))
+        .with_state(state)
+}
+
+async fn issue_relay_ticket(
+    State(hub): State<RelayHub>,
+    principal: AuthenticatedPrincipal,
+) -> Result<Json<RelayTicketResponse>, ApiError> {
+    let ticket = hub
+        .tickets()
+        .issue(principal.user_id, principal.device_id, DEFAULT_TICKET_TTL)
+        .map_err(|_| ApiError::Internal)?;
+    Ok(Json(RelayTicketResponse {
+        ticket,
+        expires_in_secs: DEFAULT_TICKET_TTL.as_secs(),
+    }))
+}
+
+fn validate_pairing_code(code: &str) -> Result<(), ApiError> {
+    if code.len() < 8 || code.len() > 128 {
+        return Err(ApiError::BadRequest(
+            "pairing code must be 8..=128 characters".to_owned(),
+        ));
+    }
+    if !code
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ApiError::BadRequest(
+            "pairing code contains invalid characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// WebSocket upgrade for one-shot pairing rendezvous between holder and agent of the same account.
+pub async fn pair_ws_handler(
+    ws: WebSocketUpgrade,
+    Query(query): Query<PairWsQuery>,
+    State(hub): State<RelayHub>,
+) -> Result<Response, ApiError> {
+    validate_pairing_code(&query.code)?;
+    let principal = hub
+        .tickets()
+        .consume(&query.ticket)
+        .ok_or(ApiError::Unauthorized)?;
+
+    // Enforce per-account cap before upgrading.
+    {
+        let mut guard = hub.lock();
+        let now = Instant::now();
+        guard
+            .pairings
+            .retain(|_, slot| now.duration_since(slot.created_at) < PAIRING_TTL);
+        let key = (principal.user_id, query.code.clone());
+        let already_exists = guard.pairings.contains_key(&key);
+        if !already_exists {
+            let count = guard
+                .pairings
+                .keys()
+                .filter(|(uid, _)| *uid == principal.user_id)
+                .count();
+            if count >= MAX_PAIRINGS_PER_ACCOUNT {
+                return Err(ApiError::TooManyRequests {
+                    retry_after_secs: 30,
+                });
+            }
+        } else if let Some(slot) = guard.pairings.get(&key)
+            && slot.first_role == query.role
+        {
+            return Err(ApiError::Conflict(serde_json::json!({
+                "error": "pairing role already occupied"
+            })));
+        }
+    }
+
+    Ok(ws
+        .read_buffer_size(RELAY_MAX_FRAME_BYTES)
+        .write_buffer_size(RELAY_MAX_FRAME_BYTES)
+        .max_message_size(RELAY_MAX_FRAME_BYTES)
+        .max_frame_size(RELAY_MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| {
+            handle_pairing_socket(
+                socket,
+                hub,
+                principal.user_id,
+                principal.device_id,
+                query.code,
+                query.role,
+            )
+        }))
+}
+
+async fn handle_pairing_socket(
+    socket: WebSocket,
+    hub: RelayHub,
+    user_id: Uuid,
+    device_id: Uuid,
+    code: String,
+    role: RelayRole,
+) {
+    let (mut sink, mut stream) = socket.split();
+    let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(PEER_CHANNEL_CAPACITY);
+    let (revoke_tx, mut revoke_rx) = oneshot::channel::<()>();
+    let pair_conn_id = Uuid::new_v4();
+    hub.lock()
+        .pairing_revokes
+        .insert(pair_conn_id, (user_id, device_id, revoke_tx));
+
+    let key = (user_id, code);
+    enum JoinState {
+        Waiting(oneshot::Receiver<mpsc::Sender<Vec<u8>>>),
+        Matched(mpsc::Sender<Vec<u8>>),
+        Rejected,
+    }
+
+    let join_state = {
+        let mut guard = hub.lock();
+        let now = Instant::now();
+        guard
+            .pairings
+            .retain(|_, slot| now.duration_since(slot.created_at) < PAIRING_TTL);
+
+        if let Some(mut slot) = guard.pairings.remove(&key) {
+            if slot.first_role == role {
+                JoinState::Rejected
+            } else if let Some(ready_tx) = slot.peer_ready.take() {
+                if ready_tx.send(in_tx.clone()).is_ok() {
+                    JoinState::Matched(slot.first_tx)
+                } else {
+                    JoinState::Rejected
+                }
+            } else {
+                JoinState::Rejected
+            }
+        } else {
+            let (ready_tx, ready_rx) = oneshot::channel();
+            guard.pairings.insert(
+                key.clone(),
+                PairingSlot {
+                    created_at: now,
+                    first_role: role,
+                    first_tx: in_tx,
+                    peer_ready: Some(ready_tx),
+                },
+            );
+            JoinState::Waiting(ready_rx)
+        }
+    };
+
+    let peer_tx = match join_state {
+        JoinState::Rejected => {
+            hub.lock().pairing_revokes.remove(&pair_conn_id);
+            let _ = sink.send(Message::Close(None)).await;
+            return;
+        }
+        JoinState::Matched(tx) => tx,
+        JoinState::Waiting(ready_rx) => {
+            let deadline = tokio::time::sleep(PAIRING_TTL);
+            tokio::pin!(deadline);
+            tokio::select! {
+                biased;
+                _ = &mut revoke_rx => {
+                    {
+                        let mut guard = hub.lock();
+                        guard.pairings.remove(&key);
+                        guard.pairing_revokes.remove(&pair_conn_id);
+                    }
+                    let _ = sink.send(Message::Close(None)).await;
+                    return;
+                }
+                res = ready_rx => match res {
+                    Ok(tx) => tx,
+                    Err(_) => {
+                        hub.lock().pairing_revokes.remove(&pair_conn_id);
+                        let _ = sink.send(Message::Close(None)).await;
+                        return;
+                    }
+                },
+                () = &mut deadline => {
+                    {
+                        let mut guard = hub.lock();
+                        guard.pairings.remove(&key);
+                        guard.pairing_revokes.remove(&pair_conn_id);
+                    }
+                    let _ = sink.send(Message::Close(None)).await;
+                    return;
+                }
+            }
+        }
+    };
+
+    // Pipe opaque binary ciphertext frames blindly between the two paired peers.
+    pipe_binary_frames(&mut sink, &mut stream, &mut in_rx, &peer_tx, &mut revoke_rx).await;
+    hub.lock().pairing_revokes.remove(&pair_conn_id);
+}
+
+/// WebSocket upgrade for live holder <-> agent ciphertext relay.
+pub async fn relay_ws_handler(
+    ws: WebSocketUpgrade,
+    Query(query): Query<RelayWsQuery>,
+    State(hub): State<RelayHub>,
+) -> Result<Response, ApiError> {
+    let principal = hub
+        .tickets()
+        .consume(&query.ticket)
+        .ok_or(ApiError::Unauthorized)?;
+
+    if hub.account_connections(principal.user_id) >= MAX_CONNECTIONS_PER_ACCOUNT {
+        return Err(ApiError::TooManyRequests {
+            retry_after_secs: 30,
+        });
+    }
+
+    Ok(ws
+        .read_buffer_size(RELAY_MAX_FRAME_BYTES)
+        .write_buffer_size(RELAY_MAX_FRAME_BYTES)
+        .max_message_size(RELAY_MAX_FRAME_BYTES)
+        .max_frame_size(RELAY_MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| {
+            handle_relay_socket(
+                socket,
+                hub,
+                principal.user_id,
+                principal.device_id,
+                query.role,
+                query.kind,
+                query.target_holder,
+            )
+        }))
+}
+
+async fn handle_relay_socket(
+    socket: WebSocket,
+    hub: RelayHub,
+    user_id: Uuid,
+    device_id: Uuid,
+    role: RelayRole,
+    kind: HolderKind,
+    target_holder: Option<Uuid>,
+) {
+    let (mut sink, mut stream) = socket.split();
+    let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(PEER_CHANNEL_CAPACITY);
+    let (revoke_tx, mut revoke_rx) = oneshot::channel::<()>();
+    let conn_id = Uuid::new_v4();
+
+    let remote_tx_opt = {
+        let mut guard = hub.lock();
+        guard.peers.insert(
+            conn_id,
+            LivePeer {
+                user_id,
+                device_id,
+                role,
+                kind,
+                tx: in_tx.clone(),
+                revoke: Some(revoke_tx),
+            },
+        );
+
+        match role {
+            RelayRole::Agent => {
+                // Pick target holder (if requested) or highest-priority online holder of the SAME account.
+                let chosen = guard
+                    .peers
+                    .iter()
+                    .filter(|(id, p)| {
+                        **id != conn_id
+                            && p.user_id == user_id
+                            && p.role == RelayRole::Holder
+                            && target_holder.is_none_or(|wanted| p.device_id == wanted)
+                    })
+                    .min_by_key(|(_, p)| p.kind.priority())
+                    .map(|(id, p)| (*id, p.tx.clone()));
+
+                if let Some((holder_conn_id, holder_tx)) = chosen {
+                    guard.bridges.insert(conn_id, holder_tx.clone());
+                    guard.bridges.insert(holder_conn_id, in_tx);
+                    Some(holder_tx)
+                } else {
+                    None
+                }
+            }
+            RelayRole::Holder => {
+                // If an unmatched agent of the same account is waiting, bridge to it.
+                let waiting_agent = guard
+                    .peers
+                    .iter()
+                    .find(|(id, p)| {
+                        **id != conn_id
+                            && p.user_id == user_id
+                            && p.role == RelayRole::Agent
+                            && !guard.bridges.contains_key(*id)
+                    })
+                    .map(|(id, p)| (*id, p.tx.clone()));
+
+                if let Some((agent_conn_id, agent_tx)) = waiting_agent {
+                    guard.bridges.insert(conn_id, agent_tx.clone());
+                    guard.bridges.insert(agent_conn_id, in_tx);
+                    Some(agent_tx)
+                } else {
+                    None
+                }
+            }
+        }
+    };
+
+    if role == RelayRole::Agent && remote_tx_opt.is_none() {
+        // No holder of this account is reachable; close cleanly.
+        let _ = sink.send(Message::Close(None)).await;
+        cleanup_peer(&hub, conn_id);
+        return;
+    }
+
+    // Dynamic forwarding loop (holders may receive a bridged agent after connecting).
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut revoke_rx => {
+                let _ = sink.send(Message::Close(None)).await;
+                let _ = sink.flush().await;
+                break;
+            }
+            outbound = in_rx.recv() => {
+                let Some(bytes) = outbound else {
+                    break;
+                };
+                if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                    break;
+                }
+            }
+            incoming = stream.next() => {
+                match incoming {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if bytes.len() > RELAY_MAX_FRAME_BYTES {
+                            let _ = sink.send(Message::Close(None)).await;
+                            break;
+                        }
+                        let target = hub.lock().bridges.get(&conn_id).cloned();
+                        if let Some(tx) = target
+                            && tx.send(bytes.to_vec()).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if sink.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Text(_))) | Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        let _ = sink.send(Message::Close(None)).await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    cleanup_peer(&hub, conn_id);
+}
+
+fn cleanup_peer(hub: &RelayHub, conn_id: Uuid) {
+    let mut guard = hub.lock();
+    guard.peers.remove(&conn_id);
+    guard.bridges.remove(&conn_id);
+}
+
+async fn pipe_binary_frames(
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    stream: &mut futures_util::stream::SplitStream<WebSocket>,
+    in_rx: &mut mpsc::Receiver<Vec<u8>>,
+    peer_tx: &mpsc::Sender<Vec<u8>>,
+    revoke_rx: &mut oneshot::Receiver<()>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut *revoke_rx => {
+                let _ = sink.send(Message::Close(None)).await;
+                let _ = sink.flush().await;
+                break;
+            }
+            outbound = in_rx.recv() => {
+                let Some(bytes) = outbound else {
+                    break;
+                };
+                if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                    break;
+                }
+            }
+            incoming = stream.next() => {
+                match incoming {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if bytes.len() > RELAY_MAX_FRAME_BYTES {
+                            let _ = sink.send(Message::Close(None)).await;
+                            break;
+                        }
+                        if peer_tx.send(bytes.to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if sink.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Text(_))) | Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        let _ = sink.send(Message::Close(None)).await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
