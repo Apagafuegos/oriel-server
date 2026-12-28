@@ -9,6 +9,7 @@ pub mod error;
 pub mod orgs;
 pub mod proxy;
 pub mod rate_limit;
+pub mod relay;
 pub mod sends;
 pub mod telemetry;
 pub mod tls;

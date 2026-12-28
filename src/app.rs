@@ -44,6 +44,7 @@ use crate::{
     db::VaultRepository,
     error::ApiError,
     proxy::{self, hibp::HibpProxy, icons::IconProxy},
+    relay::{RelayHub, RelayRouterState, relay_router},
     sends::{AccessSendRequest, AccessSendResponse, SendRepository},
     telemetry::sanitize_uri_for_logs,
     tls::{TlsError, load_tls_acceptor},
@@ -79,6 +80,7 @@ pub struct AppState {
     pub icon_proxy: IconProxy,
     pub hibp_proxy: HibpProxy,
     pub sync_hub: SyncHub,
+    pub relay_hub: RelayHub,
     pub auth: AuthVerifier,
     pub auth_router_state: Option<AuthRouterState>,
     pub vault_repo: Option<Arc<dyn VaultRepository>>,
@@ -92,6 +94,12 @@ pub struct AppState {
 impl FromRef<AppState> for SyncHub {
     fn from_ref(state: &AppState) -> Self {
         state.sync_hub.clone()
+    }
+}
+
+impl FromRef<AppState> for RelayHub {
+    fn from_ref(state: &AppState) -> Self {
+        state.relay_hub.clone()
     }
 }
 
@@ -113,6 +121,7 @@ impl AppState {
             icon_proxy,
             hibp_proxy,
             sync_hub: SyncHub::new(),
+            relay_hub: RelayHub::new(),
             auth: AuthVerifier::default(),
             auth_router_state: None,
             vault_repo: None,
@@ -320,6 +329,11 @@ pub fn build_router(state: AppState) -> Router {
         _ => None,
     };
 
+    let relay_routes = relay_router(RelayRouterState {
+        relay_hub: state.relay_hub.clone(),
+        auth: state.auth.clone(),
+    });
+
     let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -331,7 +345,8 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/breach/range/{prefix5}",
             get(proxy::get_breach_range),
         )
-        .with_state(state);
+        .with_state(state)
+        .merge(relay_routes);
 
     if let Some(auth_routes) = auth_routes {
         router = router.merge(auth_routes);
