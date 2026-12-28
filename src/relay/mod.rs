@@ -367,7 +367,7 @@ async fn handle_pairing_socket(
             if slot.first_role == role {
                 JoinState::Rejected
             } else if let Some(ready_tx) = slot.peer_ready.take() {
-                if ready_tx.send(in_tx.clone()).is_ok() {
+                if ready_tx.send(in_tx).is_ok() {
                     JoinState::Matched(slot.first_tx)
                 } else {
                     JoinState::Rejected
@@ -400,33 +400,56 @@ async fn handle_pairing_socket(
         JoinState::Waiting(ready_rx) => {
             let deadline = tokio::time::sleep(PAIRING_TTL);
             tokio::pin!(deadline);
-            tokio::select! {
-                biased;
-                _ = &mut revoke_rx => {
-                    {
-                        let mut guard = hub.lock();
-                        guard.pairings.remove(&key);
-                        guard.pairing_revokes.remove(&pair_conn_id);
-                    }
-                    let _ = sink.send(Message::Close(None)).await;
-                    return;
-                }
-                res = ready_rx => match res {
-                    Ok(tx) => tx,
-                    Err(_) => {
-                        hub.lock().pairing_revokes.remove(&pair_conn_id);
+            tokio::pin!(ready_rx);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut revoke_rx => {
+                        {
+                            let mut guard = hub.lock();
+                            guard.pairings.remove(&key);
+                            guard.pairing_revokes.remove(&pair_conn_id);
+                        }
                         let _ = sink.send(Message::Close(None)).await;
                         return;
                     }
-                },
-                () = &mut deadline => {
-                    {
-                        let mut guard = hub.lock();
-                        guard.pairings.remove(&key);
-                        guard.pairing_revokes.remove(&pair_conn_id);
+                    res = &mut ready_rx => match res {
+                        Ok(tx) => break tx,
+                        Err(_) => {
+                            hub.lock().pairing_revokes.remove(&pair_conn_id);
+                            let _ = sink.send(Message::Close(None)).await;
+                            return;
+                        }
+                    },
+                    incoming = stream.next() => {
+                        match incoming {
+                            Some(Ok(Message::Ping(p))) => {
+                                if sink.send(Message::Pong(p)).await.is_err() {
+                                    let mut guard = hub.lock();
+                                    guard.pairings.remove(&key);
+                                    guard.pairing_revokes.remove(&pair_conn_id);
+                                    return;
+                                }
+                            }
+                            Some(Ok(Message::Pong(_))) => {}
+                            // Waiting peer disconnected before partner arrived: remove slot immediately.
+                            _ => {
+                                let mut guard = hub.lock();
+                                guard.pairings.remove(&key);
+                                guard.pairing_revokes.remove(&pair_conn_id);
+                                return;
+                            }
+                        }
                     }
-                    let _ = sink.send(Message::Close(None)).await;
-                    return;
+                    () = &mut deadline => {
+                        {
+                            let mut guard = hub.lock();
+                            guard.pairings.remove(&key);
+                            guard.pairing_revokes.remove(&pair_conn_id);
+                        }
+                        let _ = sink.send(Message::Close(None)).await;
+                        return;
+                    }
                 }
             }
         }
@@ -434,6 +457,7 @@ async fn handle_pairing_socket(
 
     // Pipe opaque binary ciphertext frames blindly between the two paired peers.
     pipe_binary_frames(&mut sink, &mut stream, &mut in_rx, &peer_tx, &mut revoke_rx).await;
+    drop(peer_tx);
     hub.lock().pairing_revokes.remove(&pair_conn_id);
 }
 
@@ -502,7 +526,8 @@ async fn handle_relay_socket(
 
         match role {
             RelayRole::Agent => {
-                // Pick target holder (if requested) or highest-priority online holder of the SAME account.
+                // Pick target holder (if requested) or highest-priority idle online holder of the SAME account.
+                // Never hijack a holder connection that is already bridged to another active agent.
                 let chosen = guard
                     .peers
                     .iter()
@@ -510,6 +535,7 @@ async fn handle_relay_socket(
                         **id != conn_id
                             && p.user_id == user_id
                             && p.role == RelayRole::Holder
+                            && !guard.bridges.contains_key(*id)
                             && target_holder.is_none_or(|wanted| p.device_id == wanted)
                     })
                     .min_by_key(|(_, p)| p.kind.priority())
@@ -575,6 +601,8 @@ async fn handle_relay_socket(
             }
             outbound = in_rx.recv() => {
                 let Some(bytes) = outbound else {
+                    let _ = sink.send(Message::Close(None)).await;
+                    let _ = sink.flush().await;
                     break;
                 };
                 if sink.send(Message::Binary(bytes.into())).await.is_err() {
@@ -615,8 +643,13 @@ async fn handle_relay_socket(
 
 fn cleanup_peer(hub: &RelayHub, conn_id: Uuid) {
     let mut guard = hub.lock();
-    guard.peers.remove(&conn_id);
+    let removed = guard.peers.remove(&conn_id);
     guard.bridges.remove(&conn_id);
+    // Free any partner that was bridged to this disconnected peer so a holder
+    // can immediately accept the next agent connection.
+    if let Some(peer) = removed {
+        guard.bridges.retain(|_, tx| !tx.same_channel(&peer.tx));
+    }
 }
 
 async fn pipe_binary_frames(
@@ -636,6 +669,8 @@ async fn pipe_binary_frames(
             }
             outbound = in_rx.recv() => {
                 let Some(bytes) = outbound else {
+                    let _ = sink.send(Message::Close(None)).await;
+                    let _ = sink.flush().await;
                     break;
                 };
                 if sink.send(Message::Binary(bytes.into())).await.is_err() {
