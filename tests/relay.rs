@@ -127,10 +127,11 @@ async fn relay_supports_large_frames_failover_priority_and_instant_revocation() 
         .tickets()
         .issue(user, phone_id, DEFAULT_TICKET_TTL)
         .unwrap();
-    let (mut _phone_ws, _) =
-        connect_async(format!("{base}/api/v1/relay/ws?ticket={t_phone}&role=holder&kind=phone"))
-            .await
-            .unwrap();
+    let (mut _phone_ws, _) = connect_async(format!(
+        "{base}/api/v1/relay/ws?ticket={t_phone}&role=holder&kind=phone"
+    ))
+    .await
+    .unwrap();
 
     let t_desktop = state
         .relay_hub
@@ -149,10 +150,11 @@ async fn relay_supports_large_frames_failover_priority_and_instant_revocation() 
         .tickets()
         .issue(user, agent_id, DEFAULT_TICKET_TTL)
         .unwrap();
-    let (mut agent_ws, _) =
-        connect_async(format!("{base}/api/v1/relay/ws?ticket={t_agent}&role=agent"))
-            .await
-            .unwrap();
+    let (mut agent_ws, _) = connect_async(format!(
+        "{base}/api/v1/relay/ws?ticket={t_agent}&role=agent"
+    ))
+    .await
+    .unwrap();
 
     // 70 KiB frame (under 128 KiB relay limit, far above 4 KiB sync limit).
     let chunk = vec![0x42u8; 70 * 1024];
@@ -173,7 +175,10 @@ async fn relay_supports_large_frames_failover_priority_and_instant_revocation() 
     let closed = tokio::time::timeout(Duration::from_secs(2), agent_ws.next())
         .await
         .unwrap();
-    assert!(matches!(closed, None | Some(Ok(Message::Close(_))) | Some(Err(_))));
+    assert!(matches!(
+        closed,
+        None | Some(Ok(Message::Close(_))) | Some(Err(_))
+    ));
 }
 
 #[tokio::test]
@@ -188,10 +193,11 @@ async fn relay_enforces_per_account_connection_limit_and_frame_cap() {
             .tickets()
             .issue(user, Uuid::new_v4(), DEFAULT_TICKET_TTL)
             .unwrap();
-        let (ws, _) =
-            connect_async(format!("{base}/api/v1/relay/ws?ticket={t}&role=holder&kind=desktop"))
-                .await
-                .unwrap();
+        let (ws, _) = connect_async(format!(
+            "{base}/api/v1/relay/ws?ticket={t}&role=holder&kind=desktop"
+        ))
+        .await
+        .unwrap();
         sockets.push(ws);
     }
 
@@ -213,5 +219,8 @@ async fn relay_enforces_per_account_connection_limit_and_frame_cap() {
     let next = tokio::time::timeout(Duration::from_secs(2), sockets[0].next())
         .await
         .unwrap();
-    assert!(matches!(next, None | Some(Ok(Message::Close(_))) | Some(Err(_))));
+    assert!(matches!(
+        next,
+        None | Some(Ok(Message::Close(_))) | Some(Err(_))
+    ));
 }
