@@ -382,3 +382,149 @@ async fn pair_bootstrap_and_relay_only_agent_token_enforce_least_privilege() {
         Message::Binary(b"hello-via-relay-token".to_vec().into())
     );
 }
+
+#[tokio::test]
+async fn sleeping_desktop_is_probed_evicted_and_fails_over_to_phone() {
+    use oriel_server::{
+        auth::AuthVerifier,
+        relay::{RelayHub, RelayRouterState, relay_router},
+    };
+
+    let hub = RelayHub::with_liveness(Duration::ZERO, Duration::from_millis(150));
+    let router = relay_router(RelayRouterState {
+        relay_hub: hub.clone(),
+        auth: AuthVerifier::default(),
+        relay_tokens: None,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let ws_base = format!("ws://{addr}");
+    let user = Uuid::new_v4();
+
+    // 1. Connect a "sleeping" desktop holder that never reads or answers Ping frames.
+    let t_desktop = hub
+        .tickets()
+        .issue(user, Uuid::new_v4(), DEFAULT_TICKET_TTL)
+        .unwrap();
+    assert!(!t_desktop.starts_with('-') && !t_desktop.starts_with('_'));
+    let (_sleeping_desktop, _) = connect_async(format!(
+        "{ws_base}/api/v1/relay/ws?ticket={t_desktop}&role=holder&kind=desktop"
+    ))
+    .await
+    .unwrap();
+
+    // 2. Connect an awake phone holder that actively responds to Ping frames.
+    let t_phone = hub
+        .tickets()
+        .issue(user, Uuid::new_v4(), DEFAULT_TICKET_TTL)
+        .unwrap();
+    let (mut phone_ws, _) = connect_async(format!(
+        "{ws_base}/api/v1/relay/ws?ticket={t_phone}&role=holder&kind=phone"
+    ))
+    .await
+    .unwrap();
+    let phone_task = tokio::spawn(async move {
+        while let Some(Ok(msg)) = phone_ws.next().await {
+            match msg {
+                Message::Ping(p) => {
+                    let _ = phone_ws.send(Message::Pong(p)).await;
+                }
+                Message::Binary(b) => return Some(b.to_vec()),
+                _ => {}
+            }
+        }
+        None
+    });
+
+    // 3. Agent connects -> server probes desktop, evicts it after 150ms, probes phone, and bridges!
+    let t_agent = hub
+        .tickets()
+        .issue(user, Uuid::new_v4(), DEFAULT_TICKET_TTL)
+        .unwrap();
+    let (mut agent_ws, _) = connect_async(format!(
+        "{ws_base}/api/v1/relay/ws?ticket={t_agent}&role=agent"
+    ))
+    .await
+    .unwrap();
+    agent_ws
+        .send(Message::Binary(b"failover-to-phone".to_vec().into()))
+        .await
+        .unwrap();
+
+    let received = tokio::time::timeout(Duration::from_secs(2), phone_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.as_deref(), Some(b"failover-to-phone".as_slice()));
+}
+
+#[tokio::test]
+async fn dropping_holder_closes_bridged_agent_so_it_cannot_hijack_next_holder() {
+    let (base, state) = spawn_server().await;
+    let user = Uuid::new_v4();
+
+    let t_h1 = state
+        .relay_hub
+        .tickets()
+        .issue(user, Uuid::new_v4(), DEFAULT_TICKET_TTL)
+        .unwrap();
+    let (h1_ws, _) = connect_async(format!(
+        "{base}/api/v1/relay/ws?ticket={t_h1}&role=holder&kind=desktop"
+    ))
+    .await
+    .unwrap();
+
+    let t_a1 = state
+        .relay_hub
+        .tickets()
+        .issue(user, Uuid::new_v4(), DEFAULT_TICKET_TTL)
+        .unwrap();
+    let (mut a1_ws, _) = connect_async(format!("{base}/api/v1/relay/ws?ticket={t_a1}&role=agent"))
+        .await
+        .unwrap();
+
+    // Drop the first holder -> its bridged agent MUST be closed cleanly.
+    drop(h1_ws);
+    let closed = tokio::time::timeout(Duration::from_secs(2), a1_ws.next())
+        .await
+        .unwrap();
+    assert!(matches!(
+        closed,
+        None | Some(Ok(Message::Close(_))) | Some(Err(_))
+    ));
+
+    // A fresh desktop holder and fresh agent MUST bridge cleanly without interference.
+    let t_h2 = state
+        .relay_hub
+        .tickets()
+        .issue(user, Uuid::new_v4(), DEFAULT_TICKET_TTL)
+        .unwrap();
+    let (mut h2_ws, _) = connect_async(format!(
+        "{base}/api/v1/relay/ws?ticket={t_h2}&role=holder&kind=desktop"
+    ))
+    .await
+    .unwrap();
+
+    let t_a2 = state
+        .relay_hub
+        .tickets()
+        .issue(user, Uuid::new_v4(), DEFAULT_TICKET_TTL)
+        .unwrap();
+    let (mut a2_ws, _) = connect_async(format!("{base}/api/v1/relay/ws?ticket={t_a2}&role=agent"))
+        .await
+        .unwrap();
+
+    a2_ws
+        .send(Message::Binary(b"fresh-agent".to_vec().into()))
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), h2_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, Message::Binary(b"fresh-agent".to_vec().into()));
+}

@@ -37,6 +37,7 @@ use crate::{
     db::{DbError, UserRecord, VaultRepository},
     error::ApiError,
     rate_limit::{AuthRateLimiter, RateLimitExceeded, extract_client_ip},
+    relay::RelayHub,
     ws::SyncHub,
 };
 
@@ -114,6 +115,7 @@ pub struct AuthRouterState {
     pub session_repo: Arc<dyn AuthSessionRepository>,
     pub token_authority: Ed25519TokenAuthority,
     pub sync_hub: SyncHub,
+    pub relay_hub: RelayHub,
     pub rate_limiter: AuthRateLimiter,
     pub trusted_proxies: Vec<IpNet>,
     pub mfa: Option<MfaService>,
@@ -162,6 +164,7 @@ impl AuthRouterState {
             session_repo,
             token_authority,
             sync_hub,
+            relay_hub: RelayHub::new(),
             rate_limiter,
             trusted_proxies,
             mfa: None,
@@ -896,7 +899,8 @@ async fn refresh_token_handler(
         } => {
             // Immediately sever active WebSocket connections for the compromised device
             // and append a tamper-evident security audit log entry.
-            let closed = state.sync_hub.revoke_device(user_id, device_id);
+            let closed = state.sync_hub.revoke_device(user_id, device_id)
+                + state.relay_hub.revoke_device(user_id, device_id);
             let _ = state
                 .session_repo
                 .record_security_audit(

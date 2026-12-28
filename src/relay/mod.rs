@@ -56,9 +56,22 @@ pub const MAX_PAIRINGS_PER_ACCOUNT: usize = 4;
 /// Bounded per-peer frame channel capacity for backpressure.
 const PEER_CHANNEL_CAPACITY: usize = 32;
 
-/// Server-initiated WebSocket ping interval (4 minutes) to keep mobile NAT mappings
-/// alive without requiring client wake-up alarms.
+/// Server-initiated WebSocket ping interval for phones/headless holders (4 minutes)
+/// to keep mobile NAT mappings alive without requiring client wake-up alarms.
 const RELAY_PING_INTERVAL: Duration = Duration::from_secs(4 * 60);
+
+/// Shorter ping interval for desktop holders (30 seconds) so sleeping laptops are
+/// detected and evicted promptly.
+const DESKTOP_PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Maximum wait for a Pong reply to a periodic keepalive Ping before evicting a dead peer.
+const PONG_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default window during which a recently active holder skips the pre-bridge liveness probe.
+const DEFAULT_FRESH_WINDOW: Duration = Duration::from_secs(5);
+
+/// Default wait for an on-demand Ping/Pong liveness probe before failing over to the next holder.
+const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Role of a relay endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -125,12 +138,18 @@ pub struct PairBootstrapResponse {
     pub relay_token: Option<String>,
 }
 
+enum PeerCommand {
+    Binary(Vec<u8>),
+    Probe(oneshot::Sender<()>),
+}
+
 struct LivePeer {
     user_id: Uuid,
     device_id: Uuid,
     role: RelayRole,
     kind: HolderKind,
-    tx: mpsc::Sender<Vec<u8>>,
+    last_seen: Instant,
+    tx: mpsc::Sender<PeerCommand>,
     revoke: Option<oneshot::Sender<()>>,
 }
 
@@ -147,8 +166,8 @@ struct RelayStateInner {
     pairings: HashMap<(Uuid, String), PairingSlot>,
     /// Live peers indexed by connection id.
     peers: HashMap<Uuid, LivePeer>,
-    /// Active bridged sessions: peer_conn_id -> remote_tx.
-    bridges: HashMap<Uuid, mpsc::Sender<Vec<u8>>>,
+    /// Active bridged sessions: peer_conn_id -> (partner_conn_id, partner_tx).
+    bridges: HashMap<Uuid, (Uuid, mpsc::Sender<PeerCommand>)>,
     /// Revocation triggers for waiting or active pairing sockets: `conn_id -> (user_id, device_id, tx)`.
     pairing_revokes: HashMap<Uuid, (Uuid, Uuid, oneshot::Sender<()>)>,
     /// Auth epoch captured at ticket issuance (keyed by SHA-256 of ticket) for `/pair-bootstrap`.
@@ -156,18 +175,37 @@ struct RelayStateInner {
 }
 
 /// Central blind relay hub managing pairing rendezvous, live holder/agent sessions,
-/// per-account caps, and instant revocation.
-#[derive(Clone, Default)]
+/// per-account caps, active liveness probing for failover, and instant revocation.
+#[derive(Clone)]
 pub struct RelayHub {
     tickets: WsTicketStore,
     agent_tickets: WsTicketStore,
     inner: Arc<Mutex<RelayStateInner>>,
+    fresh_window: Duration,
+    probe_timeout: Duration,
+}
+
+impl Default for RelayHub {
+    fn default() -> Self {
+        Self::with_liveness(DEFAULT_FRESH_WINDOW, DEFAULT_PROBE_TIMEOUT)
+    }
 }
 
 impl RelayHub {
-    /// Create a new empty relay hub.
+    /// Create a new empty relay hub with default liveness probing windows.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a relay hub with custom pre-bridge liveness probe thresholds (used in tests).
+    pub fn with_liveness(fresh_window: Duration, probe_timeout: Duration) -> Self {
+        Self {
+            tickets: WsTicketStore::new(),
+            agent_tickets: WsTicketStore::new(),
+            inner: Arc::new(Mutex::new(RelayStateInner::default())),
+            fresh_window,
+            probe_timeout,
+        }
     }
 
     /// Borrow the full-privilege single-use ticket store (holders, pairing, authenticated agents).
@@ -237,7 +275,14 @@ impl RelayHub {
 
         let mut revoked = 0;
         for id in peer_ids {
-            guard.bridges.remove(&id);
+            if let Some((partner_id, _)) = guard.bridges.remove(&id) {
+                guard.bridges.remove(&partner_id);
+                if let Some(partner) = guard.peers.get_mut(&partner_id)
+                    && let Some(tx) = partner.revoke.take()
+                {
+                    let _ = tx.send(());
+                }
+            }
             if let Some(mut peer) = guard.peers.remove(&id) {
                 if let Some(tx) = peer.revoke.take() {
                     let _ = tx.send(());
@@ -683,11 +728,11 @@ async fn handle_relay_socket(
     target_holder: Option<Uuid>,
 ) {
     let (mut sink, mut stream) = socket.split();
-    let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(PEER_CHANNEL_CAPACITY);
+    let (in_tx, mut in_rx) = mpsc::channel::<PeerCommand>(PEER_CHANNEL_CAPACITY);
     let (revoke_tx, mut revoke_rx) = oneshot::channel::<()>();
     let conn_id = Uuid::new_v4();
 
-    let remote_tx_opt = {
+    {
         let mut guard = hub.lock();
         guard.peers.insert(
             conn_id,
@@ -696,74 +741,106 @@ async fn handle_relay_socket(
                 device_id,
                 role,
                 kind,
+                last_seen: Instant::now(),
                 tx: in_tx.clone(),
                 revoke: Some(revoke_tx),
             },
         );
+    }
 
-        match role {
-            RelayRole::Agent => {
-                // Pick target holder (if requested) or highest-priority idle online holder of the SAME account.
-                // Never hijack a holder connection that is already bridged to another active agent.
-                let chosen = guard
+    if role == RelayRole::Agent {
+        let mut tried: Vec<Uuid> = Vec::new();
+        let mut bridged = false;
+
+        loop {
+            let candidate = {
+                let guard = hub.lock();
+                let now = Instant::now();
+                guard
                     .peers
                     .iter()
                     .filter(|(id, p)| {
                         **id != conn_id
+                            && !tried.contains(*id)
                             && p.user_id == user_id
                             && p.role == RelayRole::Holder
                             && !guard.bridges.contains_key(*id)
                             && target_holder.is_none_or(|wanted| p.device_id == wanted)
                     })
                     .min_by_key(|(_, p)| p.kind.priority())
-                    .map(|(id, p)| (*id, p.tx.clone()));
+                    .map(|(id, p)| {
+                        let is_fresh =
+                            now.saturating_duration_since(p.last_seen) < hub.fresh_window;
+                        (*id, p.tx.clone(), is_fresh)
+                    })
+            };
 
-                if let Some((holder_conn_id, holder_tx)) = chosen {
-                    guard.bridges.insert(conn_id, holder_tx.clone());
-                    guard.bridges.insert(holder_conn_id, in_tx);
-                    Some(holder_tx)
-                } else {
-                    None
+            let Some((holder_conn_id, holder_tx, is_fresh)) = candidate else {
+                break;
+            };
+            tried.push(holder_conn_id);
+
+            // If this holder has been idle longer than `fresh_window`, probe it with a
+            // real WebSocket Ping/Pong before committing the bridge so a sleeping laptop
+            // is evicted immediately and failover reaches the Android phone within seconds.
+            if !is_fresh {
+                let (probe_tx, probe_rx) = oneshot::channel();
+                let alive = holder_tx.send(PeerCommand::Probe(probe_tx)).await.is_ok()
+                    && matches!(
+                        tokio::time::timeout(hub.probe_timeout, probe_rx).await,
+                        Ok(Ok(()))
+                    );
+                if !alive {
+                    evict_dead_peer(&hub, holder_conn_id);
+                    continue;
                 }
             }
-            RelayRole::Holder => {
-                // If an unmatched agent of the same account is waiting, bridge to it.
-                let waiting_agent = guard
-                    .peers
-                    .iter()
-                    .find(|(id, p)| {
-                        **id != conn_id
-                            && p.user_id == user_id
-                            && p.role == RelayRole::Agent
-                            && !guard.bridges.contains_key(*id)
-                    })
-                    .map(|(id, p)| (*id, p.tx.clone()));
 
-                if let Some((agent_conn_id, agent_tx)) = waiting_agent {
-                    guard.bridges.insert(conn_id, agent_tx.clone());
-                    guard.bridges.insert(agent_conn_id, in_tx);
-                    Some(agent_tx)
-                } else {
-                    None
-                }
+            let mut guard = hub.lock();
+            if guard.peers.contains_key(&holder_conn_id)
+                && !guard.bridges.contains_key(&holder_conn_id)
+                && guard.peers.contains_key(&conn_id)
+            {
+                guard
+                    .bridges
+                    .insert(conn_id, (holder_conn_id, holder_tx.clone()));
+                guard
+                    .bridges
+                    .insert(holder_conn_id, (conn_id, in_tx.clone()));
+                bridged = true;
+                break;
             }
         }
-    };
 
-    if role == RelayRole::Agent && remote_tx_opt.is_none() {
-        // No holder of this account is reachable; close cleanly.
-        let _ = sink.send(Message::Close(None)).await;
-        cleanup_peer(&hub, conn_id);
-        return;
+        if !bridged {
+            // No live holder of this account is reachable; close cleanly.
+            let _ = sink.send(Message::Close(None)).await;
+            cleanup_peer(&hub, conn_id);
+            return;
+        }
     }
 
-    // Dynamic forwarding loop (holders may receive a bridged agent after connecting).
-    let mut ping_interval = tokio::time::interval(RELAY_PING_INTERVAL);
+    // Dynamic forwarding loop with active Ping/Pong liveness enforcement.
+    let ping_every = match (role, kind) {
+        (RelayRole::Holder, HolderKind::Desktop) => DESKTOP_PING_INTERVAL,
+        _ => RELAY_PING_INTERVAL,
+    };
+    let mut ping_interval = tokio::time::interval(ping_every);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Skip the immediate first tick so we don't ping at t=0.
     ping_interval.tick().await;
 
+    let mut pending_probes: Vec<oneshot::Sender<()>> = Vec::new();
+    let mut pong_deadline: Option<tokio::time::Instant> = None;
+
     loop {
+        let pong_timeout_fut = async {
+            match pong_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         tokio::select! {
             biased;
             _ = &mut revoke_rx => {
@@ -771,19 +848,40 @@ async fn handle_relay_socket(
                 let _ = sink.flush().await;
                 break;
             }
+            _ = pong_timeout_fut => {
+                // Peer did not reply to our keepalive Ping in time (e.g. laptop slept).
+                let _ = sink.send(Message::Close(None)).await;
+                break;
+            }
             _ = ping_interval.tick() => {
                 if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
                     break;
                 }
+                if pong_deadline.is_none() {
+                    pong_deadline = Some(tokio::time::Instant::now() + PONG_TIMEOUT);
+                }
             }
             outbound = in_rx.recv() => {
-                let Some(bytes) = outbound else {
+                let Some(cmd) = outbound else {
                     let _ = sink.send(Message::Close(None)).await;
                     let _ = sink.flush().await;
                     break;
                 };
-                if sink.send(Message::Binary(bytes.into())).await.is_err() {
-                    break;
+                match cmd {
+                    PeerCommand::Binary(bytes) => {
+                        if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    PeerCommand::Probe(reply) => {
+                        pending_probes.push(reply);
+                        if sink.send(Message::Ping(b"probe".to_vec().into())).await.is_err() {
+                            break;
+                        }
+                        if pong_deadline.is_none() {
+                            pong_deadline = Some(tokio::time::Instant::now() + PONG_TIMEOUT);
+                        }
+                    }
                 }
             }
             incoming = stream.next() => {
@@ -793,19 +891,36 @@ async fn handle_relay_socket(
                             let _ = sink.send(Message::Close(None)).await;
                             break;
                         }
-                        let target = hub.lock().bridges.get(&conn_id).cloned();
+                        let target = {
+                            let mut guard = hub.lock();
+                            if let Some(p) = guard.peers.get_mut(&conn_id) {
+                                p.last_seen = Instant::now();
+                            }
+                            guard.bridges.get(&conn_id).map(|(_, tx)| tx.clone())
+                        };
                         if let Some(tx) = target
-                            && tx.send(bytes.to_vec()).await.is_err()
+                            && tx.send(PeerCommand::Binary(bytes.to_vec())).await.is_err()
                         {
                             break;
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
+                        if let Some(p) = hub.lock().peers.get_mut(&conn_id) {
+                            p.last_seen = Instant::now();
+                        }
                         if sink.send(Message::Pong(payload)).await.is_err() {
                             break;
                         }
                     }
-                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Pong(_))) => {
+                        pong_deadline = None;
+                        if let Some(p) = hub.lock().peers.get_mut(&conn_id) {
+                            p.last_seen = Instant::now();
+                        }
+                        for reply in pending_probes.drain(..) {
+                            let _ = reply.send(());
+                        }
+                    }
                     Some(Ok(Message::Text(_))) | Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
                         let _ = sink.send(Message::Close(None)).await;
                         break;
@@ -818,14 +933,29 @@ async fn handle_relay_socket(
     cleanup_peer(&hub, conn_id);
 }
 
+fn evict_dead_peer(hub: &RelayHub, conn_id: Uuid) {
+    let mut guard = hub.lock();
+    guard.bridges.remove(&conn_id);
+    if let Some(mut peer) = guard.peers.remove(&conn_id)
+        && let Some(tx) = peer.revoke.take()
+    {
+        let _ = tx.send(());
+    }
+}
+
 fn cleanup_peer(hub: &RelayHub, conn_id: Uuid) {
     let mut guard = hub.lock();
-    let removed = guard.peers.remove(&conn_id);
-    guard.bridges.remove(&conn_id);
-    // Free any partner that was bridged to this disconnected peer so a holder
-    // can immediately accept the next agent connection.
-    if let Some(peer) = removed {
-        guard.bridges.retain(|_, tx| !tx.same_channel(&peer.tx));
+    guard.peers.remove(&conn_id);
+    if let Some((partner_id, _)) = guard.bridges.remove(&conn_id) {
+        guard.bridges.remove(&partner_id);
+        // Close the bridged partner cleanly so a dropped holder never leaves an
+        // orphaned agent hanging around to hijack the next holder, and a finished
+        // agent lets the holder open a fresh Noise session immediately.
+        if let Some(partner) = guard.peers.get_mut(&partner_id)
+            && let Some(tx) = partner.revoke.take()
+        {
+            let _ = tx.send(());
+        }
     }
 }
 

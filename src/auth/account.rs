@@ -345,6 +345,7 @@ async fn password_finish(
         .ok_or(ApiError::Unauthorized)?;
     for device in &updated.signed_out {
         accounts.sync_hub.revoke_device(principal.user_id, *device);
+        accounts.relay_hub.revoke_device(principal.user_id, *device);
     }
     state.audit(&principal, "account.password_changed").await;
     let access_token = accounts
@@ -512,6 +513,10 @@ async fn sign_out_device(
     state
         .accounts
         .sync_hub
+        .revoke_device(principal.user_id, device_id);
+    state
+        .accounts
+        .relay_hub
         .revoke_device(principal.user_id, device_id);
     state.audit(&principal, "account.device_signed_out").await;
     Ok(Json(Done {}))

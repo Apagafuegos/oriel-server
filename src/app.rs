@@ -148,7 +148,8 @@ impl AppState {
         self
     }
 
-    pub fn with_auth_router(mut self, auth_state: AuthRouterState) -> Self {
+    pub fn with_auth_router(mut self, mut auth_state: AuthRouterState) -> Self {
+        auth_state.relay_hub = self.relay_hub.clone();
         self.auth = AuthVerifier::new(Arc::new(SessionVerifier {
             tokens: auth_state.token_authority.clone(),
             sessions: Arc::clone(&auth_state.session_repo),
