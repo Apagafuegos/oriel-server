@@ -21,11 +21,21 @@ pub const ACCESS_TOKEN_PREFIX: &str = "v4.pk";
 /// Wire prefix for short-lived MFA challenge tokens (strictly distinct from access tokens).
 pub const MFA_CHALLENGE_PREFIX: &str = "v4.pkmfa";
 
+/// Wire prefix for long-lived relay-only agent tokens (strictly restricted to
+/// `/api/v1/relay/ticket` for `role=agent`; rejected by all vault/sync/account endpoints).
+pub const RELAY_AGENT_TOKEN_PREFIX: &str = "v4.pkrelay";
+
 /// Domain-separation prefix authenticated under the access-token Ed25519 signature.
 const ACCESS_TOKEN_DOMAIN: &[u8] = b"pk-access-token-v1\0";
 
 /// Domain-separation prefix authenticated under the MFA challenge Ed25519 signature.
 const MFA_CHALLENGE_DOMAIN: &[u8] = b"pk-mfa-challenge-v1\0";
+
+/// Domain-separation prefix authenticated under the relay-only agent token Ed25519 signature.
+const RELAY_AGENT_TOKEN_DOMAIN: &[u8] = b"pk-relay-agent-v1\0";
+
+/// Maximum lifetime of a relay-only agent token (90 days).
+pub const RELAY_AGENT_TOKEN_TTL_SECS: i64 = 90 * 24 * 60 * 60;
 
 /// Wire prefix and signing domain of a proof that the password was just entered.
 const PASSWORD_PROOF_PREFIX: &str = "v4.pkproof";
@@ -62,6 +72,17 @@ pub struct MfaChallengeClaims {
     pub dev: Uuid,
     pub device_name: String,
     pub device_platform: String,
+    pub ep: i64,
+    pub iat: i64,
+    pub exp: i64,
+    pub jti: Uuid,
+}
+
+/// Claims carried inside a signed relay-only agent token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayAgentTokenClaims {
+    pub sub: Uuid,
+    pub dev: Uuid,
     pub ep: i64,
     pub iat: i64,
     pub exp: i64,
@@ -257,6 +278,55 @@ impl Ed25519TokenAuthority {
         let valid = claims.iat <= now_unix_secs.saturating_add(MAX_CLOCK_SKEW_SECS)
             && now_unix_secs < claims.exp;
         (same && valid).then_some(()).ok_or(AuthError::InvalidToken)
+    }
+
+    /// Issue a domain-separated relay-only token allowing a paired agent to mint
+    /// single-use `role=agent` relay WebSocket tickets without holding an account access token.
+    pub fn issue_relay_agent_token(
+        &self,
+        user_id: Uuid,
+        device_id: Uuid,
+        auth_epoch: i64,
+        now_unix_secs: i64,
+    ) -> Result<String, AuthError> {
+        let claims = RelayAgentTokenClaims {
+            sub: user_id,
+            dev: device_id,
+            ep: auth_epoch,
+            iat: now_unix_secs,
+            exp: now_unix_secs.saturating_add(RELAY_AGENT_TOKEN_TTL_SECS),
+            jti: Uuid::new_v4(),
+        };
+        self.sign_envelope(RELAY_AGENT_TOKEN_PREFIX, RELAY_AGENT_TOKEN_DOMAIN, &claims)
+    }
+
+    /// Verify a relay-only agent token at `now_unix_secs` using strict Ed25519 verification
+    /// under `RELAY_AGENT_TOKEN_DOMAIN`. Never accepts access tokens or MFA tokens.
+    pub fn verify_relay_agent_token_at(
+        &self,
+        token: &str,
+        now_unix_secs: i64,
+    ) -> Result<AuthenticatedPrincipal, AuthError> {
+        let claims: RelayAgentTokenClaims =
+            self.verify_envelope(token, RELAY_AGENT_TOKEN_PREFIX, RELAY_AGENT_TOKEN_DOMAIN)?;
+
+        if claims.exp <= claims.iat
+            || claims.exp.saturating_sub(claims.iat) > RELAY_AGENT_TOKEN_TTL_SECS
+        {
+            return Err(AuthError::InvalidToken);
+        }
+        if claims.iat > now_unix_secs.saturating_add(MAX_CLOCK_SKEW_SECS) {
+            return Err(AuthError::InvalidToken);
+        }
+        if now_unix_secs >= claims.exp {
+            return Err(AuthError::InvalidToken);
+        }
+
+        Ok(AuthenticatedPrincipal {
+            user_id: claims.sub,
+            device_id: claims.dev,
+            auth_epoch: claims.ep,
+        })
     }
 
     fn sign_envelope<T: Serialize>(

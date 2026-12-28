@@ -329,9 +329,19 @@ pub fn build_router(state: AppState) -> Router {
         _ => None,
     };
 
+    let relay_tokens =
+        state
+            .auth_router_state
+            .as_ref()
+            .map(|auth_state| crate::relay::RelayTokenAuthority {
+                tokens: auth_state.token_authority.clone(),
+                sessions: Some(Arc::clone(&auth_state.session_repo)),
+            });
+
     let relay_routes = relay_router(RelayRouterState {
         relay_hub: state.relay_hub.clone(),
         auth: state.auth.clone(),
+        relay_tokens,
     });
 
     let mut router = Router::new()
