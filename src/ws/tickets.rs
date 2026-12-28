@@ -71,6 +71,10 @@ impl WsTicketStore {
     ) -> Result<String, WsTicketError> {
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).map_err(|err| WsTicketError::Entropy(err.to_string()))?;
+        // Clear the top bit so the leading base64url character is always an ASCII letter
+        // (indices 0..31 = 'A'..'Z','a'..'f'), never '-' or '_', preventing CLI flag
+        // misparsing (e.g. `oriel link --ticket <ticket>`) while retaining 255-bit entropy.
+        raw[0] &= 0x7F;
         let ticket = URL_SAFE_NO_PAD.encode(raw);
         let key: [u8; 32] = Sha256::digest(ticket.as_bytes()).into();
 
