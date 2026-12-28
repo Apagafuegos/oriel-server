@@ -50,6 +50,10 @@ pub const MAX_PAIRINGS_PER_ACCOUNT: usize = 4;
 /// Bounded per-peer frame channel capacity for backpressure.
 const PEER_CHANNEL_CAPACITY: usize = 32;
 
+/// Server-initiated WebSocket ping interval (4 minutes) to keep mobile NAT mappings
+/// alive without requiring client wake-up alarms.
+const RELAY_PING_INTERVAL: Duration = Duration::from_secs(4 * 60);
+
 /// Role of a relay endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -549,6 +553,11 @@ async fn handle_relay_socket(
     }
 
     // Dynamic forwarding loop (holders may receive a bridged agent after connecting).
+    let mut ping_interval = tokio::time::interval(RELAY_PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate first tick so we don't ping at t=0.
+    ping_interval.tick().await;
+
     loop {
         tokio::select! {
             biased;
@@ -556,6 +565,11 @@ async fn handle_relay_socket(
                 let _ = sink.send(Message::Close(None)).await;
                 let _ = sink.flush().await;
                 break;
+            }
+            _ = ping_interval.tick() => {
+                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
             }
             outbound = in_rx.recv() => {
                 let Some(bytes) = outbound else {
