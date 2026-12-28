@@ -224,3 +224,161 @@ async fn relay_enforces_per_account_connection_limit_and_frame_cap() {
         None | Some(Ok(Message::Close(_))) | Some(Err(_))
     ));
 }
+
+#[tokio::test]
+async fn pair_bootstrap_and_relay_only_agent_token_enforce_least_privilege() {
+    use std::sync::Arc;
+
+    use axum::http::StatusCode;
+    use oriel_server::{
+        auth::{
+            AuthVerifier, TokenVerifier,
+            tokens::{Ed25519TokenAuthority, RELAY_AGENT_TOKEN_PREFIX},
+        },
+        relay::{
+            PairBootstrapResponse, RelayHub, RelayRouterState, RelayTicketResponse,
+            RelayTokenAuthority, relay_router,
+        },
+    };
+
+    let authority = Ed25519TokenAuthority::generate(Duration::from_secs(900)).unwrap();
+    let hub = RelayHub::new();
+    let router = relay_router(RelayRouterState {
+        relay_hub: hub.clone(),
+        auth: AuthVerifier::new(Arc::new(authority.clone())),
+        relay_tokens: Some(RelayTokenAuthority {
+            tokens: authority.clone(),
+            sessions: None,
+        }),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let http_base = format!("http://{addr}");
+    let ws_base = format!("ws://{addr}");
+    let client = reqwest::Client::new();
+
+    let user = Uuid::new_v4();
+    let holder_dev = Uuid::new_v4();
+    let now = chrono::Utc::now().timestamp();
+    let access_token = authority
+        .issue_access_token(user, holder_dev, 7, now)
+        .unwrap();
+
+    // 1. Holder requests a short-lived pairing ticket using its normal access token.
+    let ticket_bytes = client
+        .post(format!("{http_base}/api/v1/relay/ticket"))
+        .bearer_auth(&access_token)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let ticket_resp: RelayTicketResponse = serde_json::from_slice(&ticket_bytes).unwrap();
+
+    let post_bootstrap = |ticket: &str| {
+        let body = serde_json::to_vec(&serde_json::json!({ "ticket": ticket })).unwrap();
+        client
+            .post(format!("{http_base}/api/v1/relay/pair-bootstrap"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+    };
+
+    // 2. Agent calls /pair-bootstrap once -> consumes original ticket and returns ws_ticket + v4.pkrelay token.
+    let boot_resp = post_bootstrap(&ticket_resp.ticket).await.unwrap();
+    assert_eq!(boot_resp.status(), StatusCode::OK);
+    let boot: PairBootstrapResponse =
+        serde_json::from_slice(&boot_resp.bytes().await.unwrap()).unwrap();
+    let relay_token = boot.relay_token.unwrap();
+    assert!(relay_token.starts_with(RELAY_AGENT_TOKEN_PREFIX));
+
+    // Replaying the original pairing ticket MUST fail (401).
+    let replay_resp = post_bootstrap(&ticket_resp.ticket).await.unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Domain separation: relay_token MUST NOT verify as a normal account access token.
+    assert!(authority.verify_access_token(&relay_token).await.is_err());
+
+    // 4. Using relay_token on POST /api/v1/relay/ticket yields an agent-only ticket.
+    let mint_agent_ticket = || async {
+        let resp = client
+            .post(format!("{http_base}/api/v1/relay/ticket"))
+            .bearer_auth(&relay_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.bytes().await.unwrap();
+        serde_json::from_slice::<RelayTicketResponse>(&bytes)
+            .unwrap()
+            .ticket
+    };
+
+    // 5a. Agent-only ticket MUST be rejected for role=holder.
+    let t_holder_attempt = mint_agent_ticket().await;
+    assert!(
+        connect_async(format!(
+            "{ws_base}/api/v1/relay/ws?ticket={t_holder_attempt}&role=holder&kind=desktop"
+        ))
+        .await
+        .is_err()
+    );
+
+    // 5b. Agent-only ticket MUST be rejected for /pair/ws.
+    let t_pair_attempt = mint_agent_ticket().await;
+    assert!(
+        connect_async(format!(
+            "{ws_base}/api/v1/relay/pair/ws?ticket={t_pair_attempt}&code=abcd-1234-efgh&role=agent"
+        ))
+        .await
+        .is_err()
+    );
+
+    // 5c. Agent-only ticket MUST be rejected for /pair-bootstrap.
+    let t_boot_attempt = mint_agent_ticket().await;
+    let boot_reject = post_bootstrap(&t_boot_attempt).await.unwrap();
+    assert_eq!(boot_reject.status(), StatusCode::UNAUTHORIZED);
+
+    // 6. Agent-only ticket SUCCEEDS for /api/v1/relay/ws?role=agent and bridges to a real holder!
+    let holder_bytes = client
+        .post(format!("{http_base}/api/v1/relay/ticket"))
+        .bearer_auth(&access_token)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let holder_ticket: RelayTicketResponse = serde_json::from_slice(&holder_bytes).unwrap();
+    let (mut holder_ws, _) = connect_async(format!(
+        "{ws_base}/api/v1/relay/ws?ticket={}&role=holder&kind=desktop",
+        holder_ticket.ticket
+    ))
+    .await
+    .unwrap();
+
+    let agent_ticket = mint_agent_ticket().await;
+    let (mut agent_ws, _) = connect_async(format!(
+        "{ws_base}/api/v1/relay/ws?ticket={agent_ticket}&role=agent"
+    ))
+    .await
+    .unwrap();
+
+    agent_ws
+        .send(Message::Binary(b"hello-via-relay-token".to_vec().into()))
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), holder_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got,
+        Message::Binary(b"hello-via-relay-token".to_vec().into())
+    );
+}

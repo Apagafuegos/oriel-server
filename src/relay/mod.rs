@@ -21,16 +21,22 @@ use axum::{
         FromRef, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
+    http::HeaderMap,
     response::Response,
     routing::{get, post},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::{
-    auth::{AuthVerifier, AuthenticatedPrincipal},
+    auth::{
+        AuthError, AuthVerifier, AuthenticatedPrincipal,
+        repo::AuthSessionRepository,
+        tokens::{Ed25519TokenAuthority, RELAY_AGENT_TOKEN_PREFIX},
+    },
     error::ApiError,
     ws::{DEFAULT_TICKET_TTL, WsTicketStore},
 };
@@ -107,6 +113,18 @@ pub struct RelayTicketResponse {
     pub expires_in_secs: u64,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PairBootstrapRequest {
+    pub ticket: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PairBootstrapResponse {
+    pub ws_ticket: String,
+    pub expires_in_secs: u64,
+    pub relay_token: Option<String>,
+}
+
 struct LivePeer {
     user_id: Uuid,
     device_id: Uuid,
@@ -133,6 +151,8 @@ struct RelayStateInner {
     bridges: HashMap<Uuid, mpsc::Sender<Vec<u8>>>,
     /// Revocation triggers for waiting or active pairing sockets: `conn_id -> (user_id, device_id, tx)`.
     pairing_revokes: HashMap<Uuid, (Uuid, Uuid, oneshot::Sender<()>)>,
+    /// Auth epoch captured at ticket issuance (keyed by SHA-256 of ticket) for `/pair-bootstrap`.
+    ticket_epochs: HashMap<[u8; 32], (i64, Instant)>,
 }
 
 /// Central blind relay hub managing pairing rendezvous, live holder/agent sessions,
@@ -140,6 +160,7 @@ struct RelayStateInner {
 #[derive(Clone, Default)]
 pub struct RelayHub {
     tickets: WsTicketStore,
+    agent_tickets: WsTicketStore,
     inner: Arc<Mutex<RelayStateInner>>,
 }
 
@@ -149,9 +170,34 @@ impl RelayHub {
         Self::default()
     }
 
-    /// Borrow the single-use ticket store gating relay WebSocket upgrades.
+    /// Borrow the full-privilege single-use ticket store (holders, pairing, authenticated agents).
     pub fn tickets(&self) -> &WsTicketStore {
         &self.tickets
+    }
+
+    /// Borrow the agent-only single-use ticket store (strictly `/api/v1/relay/ws?role=agent`).
+    pub fn agent_tickets(&self) -> &WsTicketStore {
+        &self.agent_tickets
+    }
+
+    fn record_ticket_epoch(&self, ticket: &str, auth_epoch: i64, ttl: Duration) {
+        let key: [u8; 32] = Sha256::digest(ticket.as_bytes()).into();
+        let now = Instant::now();
+        let mut guard = self.lock();
+        guard.ticket_epochs.retain(|_, (_, exp)| *exp >= now);
+        guard.ticket_epochs.insert(key, (auth_epoch, now + ttl));
+    }
+
+    fn take_ticket_epoch(&self, ticket: &str) -> i64 {
+        let key: [u8; 32] = Sha256::digest(ticket.as_bytes()).into();
+        let now = Instant::now();
+        let mut guard = self.lock();
+        guard.ticket_epochs.retain(|_, (_, exp)| *exp >= now);
+        guard
+            .ticket_epochs
+            .remove(&key)
+            .map(|(epoch, _)| epoch)
+            .unwrap_or(0)
     }
 
     fn lock(&self) -> MutexGuard<'_, RelayStateInner> {
@@ -179,6 +225,7 @@ impl RelayHub {
     /// `(user_id, device_id)` and void its unused tickets.
     pub fn revoke_device(&self, user_id: Uuid, device_id: Uuid) -> usize {
         self.tickets.revoke_device(user_id, device_id);
+        self.agent_tickets.revoke_device(user_id, device_id);
         let mut guard = self.lock();
 
         let peer_ids: Vec<Uuid> = guard
@@ -216,11 +263,52 @@ impl RelayHub {
     }
 }
 
+/// Signing & verification authority for domain-separated relay-only agent tokens (`v4.pkrelay`).
+#[derive(Clone)]
+pub struct RelayTokenAuthority {
+    pub tokens: Ed25519TokenAuthority,
+    pub sessions: Option<Arc<dyn AuthSessionRepository>>,
+}
+
+impl RelayTokenAuthority {
+    pub fn issue_agent_token(
+        &self,
+        principal: AuthenticatedPrincipal,
+    ) -> Result<String, AuthError> {
+        let now_secs = chrono::Utc::now().timestamp();
+        self.tokens.issue_relay_agent_token(
+            principal.user_id,
+            principal.device_id,
+            principal.auth_epoch,
+            now_secs,
+        )
+    }
+
+    pub async fn verify_agent_token(
+        &self,
+        token: &str,
+    ) -> Result<AuthenticatedPrincipal, AuthError> {
+        let now_secs = chrono::Utc::now().timestamp();
+        let principal = self.tokens.verify_relay_agent_token_at(token, now_secs)?;
+        if let Some(sessions) = &self.sessions {
+            let active = sessions
+                .session_is_active(principal.user_id, principal.device_id, principal.auth_epoch)
+                .await
+                .map_err(|_| AuthError::Unavailable)?;
+            if !active {
+                return Err(AuthError::InvalidToken);
+            }
+        }
+        Ok(principal)
+    }
+}
+
 /// Router state for `/api/v1/relay/*`.
 #[derive(Clone)]
 pub struct RelayRouterState {
     pub relay_hub: RelayHub,
     pub auth: AuthVerifier,
+    pub relay_tokens: Option<RelayTokenAuthority>,
 }
 
 impl FromRef<RelayRouterState> for RelayHub {
@@ -239,22 +327,107 @@ impl FromRef<RelayRouterState> for AuthVerifier {
 pub fn relay_router(state: RelayRouterState) -> Router {
     Router::new()
         .route("/api/v1/relay/ticket", post(issue_relay_ticket))
+        .route("/api/v1/relay/pair-bootstrap", post(pair_bootstrap))
         .route("/api/v1/relay/pair/ws", get(pair_ws_handler))
         .route("/api/v1/relay/ws", get(relay_ws_handler))
         .with_state(state)
 }
 
+fn bearer_from_headers(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+}
+
 async fn issue_relay_ticket(
-    State(hub): State<RelayHub>,
-    principal: AuthenticatedPrincipal,
+    State(state): State<RelayRouterState>,
+    headers: HeaderMap,
 ) -> Result<Json<RelayTicketResponse>, ApiError> {
-    let ticket = hub
+    let token = bearer_from_headers(&headers).ok_or(ApiError::Unauthorized)?;
+
+    if token.starts_with(RELAY_AGENT_TOKEN_PREFIX) {
+        let authority = state.relay_tokens.as_ref().ok_or(ApiError::Unauthorized)?;
+        let principal = authority
+            .verify_agent_token(token)
+            .await
+            .map_err(|err| match err {
+                AuthError::Unavailable => ApiError::Internal,
+                AuthError::MissingToken | AuthError::InvalidToken => ApiError::Unauthorized,
+            })?;
+        let ticket = state
+            .relay_hub
+            .agent_tickets()
+            .issue(principal.user_id, principal.device_id, DEFAULT_TICKET_TTL)
+            .map_err(|_| ApiError::Internal)?;
+        return Ok(Json(RelayTicketResponse {
+            ticket,
+            expires_in_secs: DEFAULT_TICKET_TTL.as_secs(),
+        }));
+    }
+
+    let principal = state
+        .auth
+        .0
+        .verify_access_token(token)
+        .await
+        .map_err(|err| match err {
+            AuthError::Unavailable => ApiError::Internal,
+            AuthError::MissingToken | AuthError::InvalidToken => ApiError::Unauthorized,
+        })?;
+    let ticket = state
+        .relay_hub
         .tickets()
         .issue(principal.user_id, principal.device_id, DEFAULT_TICKET_TTL)
         .map_err(|_| ApiError::Internal)?;
+    state
+        .relay_hub
+        .record_ticket_epoch(&ticket, principal.auth_epoch, DEFAULT_TICKET_TTL);
     Ok(Json(RelayTicketResponse {
         ticket,
         expires_in_secs: DEFAULT_TICKET_TTL.as_secs(),
+    }))
+}
+
+/// Atomically consume a short-lived pairing ticket from `oriel link`, returning a fresh
+/// single-use pairing WebSocket ticket plus a domain-separated relay-only agent token
+/// (`v4.pkrelay`) so future `oriel run` invocations need no account access token.
+async fn pair_bootstrap(
+    State(state): State<RelayRouterState>,
+    Json(req): Json<PairBootstrapRequest>,
+) -> Result<Json<PairBootstrapResponse>, ApiError> {
+    let principal = state
+        .relay_hub
+        .tickets()
+        .consume(&req.ticket)
+        .ok_or(ApiError::Unauthorized)?;
+    let auth_epoch = state.relay_hub.take_ticket_epoch(&req.ticket);
+
+    let ws_ticket = state
+        .relay_hub
+        .tickets()
+        .issue(principal.user_id, principal.device_id, DEFAULT_TICKET_TTL)
+        .map_err(|_| ApiError::Internal)?;
+
+    let relay_token = match &state.relay_tokens {
+        Some(authority) => Some(
+            authority
+                .issue_agent_token(AuthenticatedPrincipal {
+                    user_id: principal.user_id,
+                    device_id: principal.device_id,
+                    auth_epoch,
+                })
+                .map_err(|_| ApiError::Internal)?,
+        ),
+        None => None,
+    };
+
+    Ok(Json(PairBootstrapResponse {
+        ws_ticket,
+        expires_in_secs: DEFAULT_TICKET_TTL.as_secs(),
+        relay_token,
     }))
 }
 
@@ -467,10 +640,14 @@ pub async fn relay_ws_handler(
     Query(query): Query<RelayWsQuery>,
     State(hub): State<RelayHub>,
 ) -> Result<Response, ApiError> {
-    let principal = hub
-        .tickets()
-        .consume(&query.ticket)
-        .ok_or(ApiError::Unauthorized)?;
+    let principal = match query.role {
+        RelayRole::Agent => hub
+            .tickets()
+            .consume(&query.ticket)
+            .or_else(|| hub.agent_tickets().consume(&query.ticket)),
+        RelayRole::Holder => hub.tickets().consume(&query.ticket),
+    }
+    .ok_or(ApiError::Unauthorized)?;
 
     if hub.account_connections(principal.user_id) >= MAX_CONNECTIONS_PER_ACCOUNT {
         return Err(ApiError::TooManyRequests {
